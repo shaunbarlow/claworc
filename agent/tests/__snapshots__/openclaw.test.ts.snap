@@ -35,9 +35,7 @@ exports[`agent image > openclaw.json structure matches snapshot 1`] = `
       "token": "string",
     },
     "bind": "string",
-    "controlUi": {
-      "dangerouslyDisableDeviceAuth": "boolean",
-    },
+    "controlUi": {},
     "mode": "string",
     "port": "number",
     "tailscale": {
@@ -51,7 +49,8 @@ exports[`agent image > openclaw.json structure matches snapshot 1`] = `
     "lastTouchedVersion": "string",
     "migrations": {
       "modelPolicyAllowlist": "boolean",
-      "utilityModelSeparation": "boolean",
+      "skillLibraryToolSplit": "boolean",
+      "skillWorkshopPlugin": "boolean",
       "webhookListeners": "boolean",
     },
   },
