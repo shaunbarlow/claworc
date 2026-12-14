@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"context"
+	"fmt"
 	"testing"
 
 	"github.com/gluk-w/claworc/control-plane/internal/database"
@@ -329,8 +330,10 @@ func TestApplyContextEngineConfigTeardownContinuesAfterFailure(t *testing.T) {
 
 func TestLosslessClawVersionPolicy(t *testing.T) {
 	setupHandlersTestDB(t)
-	if _, err := parseLosslessClawSettings([]byte(`{"version":"1.1.0"}`)); err != nil {
-		t.Fatalf("approved release rejected: %v", err)
+	for _, version := range []string{"1.0.0", "1.1.0", "1.1.1", "1.2.0", "1.3.0"} {
+		if _, err := parseLosslessClawSettings([]byte(fmt.Sprintf(`{"version":%q}`, version))); err != nil {
+			t.Errorf("approved release %s rejected: %v", version, err)
+		}
 	}
 	if _, err := parseLosslessClawSettings([]byte(`{"version":"latest"}`)); err == nil {
 		t.Fatal("moving npm tag was accepted")

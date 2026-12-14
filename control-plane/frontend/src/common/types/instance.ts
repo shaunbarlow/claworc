@@ -297,7 +297,7 @@ export interface SessionResetSettings {
  * lossless-claw --json`'s configJsonSchema/configUiHints. */
 export interface LosslessClawSettings {
   /** Approved lossless-claw release pin. Empty on an instance inherits the global default. */
-  version?: "1.0.0" | "1.1.0";
+  version?: "1.0.0" | "1.1.0" | "1.1.1" | "1.2.0" | "1.3.0";
   /** Fraction of the context window (0-1) that triggers compaction. */
   context_threshold?: number;
   /** Number of recent messages protected from compaction. */

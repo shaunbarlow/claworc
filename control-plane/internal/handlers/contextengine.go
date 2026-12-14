@@ -37,13 +37,16 @@ var contextEnginePluginSpecs = map[string]string{
 }
 
 // Context reconstruction is durable state, so Lossless releases are approved
-// by Claworc rather than following npm's moving latest tag. Add a version here
-// only after it has been tested with the OpenClaw versions we ship.
+// by Claworc rather than following npm's moving latest tag. Releases 1.1.1 and
+// later require OpenClaw 2026.9.2 or newer.
 const defaultLosslessClawVersion = "1.0.0"
 
 var supportedLosslessClawVersions = map[string]struct{}{
 	"1.0.0": {},
 	"1.1.0": {},
+	"1.1.1": {},
+	"1.2.0": {},
+	"1.3.0": {},
 }
 
 func isSupportedLosslessClawVersion(version string) bool {
@@ -215,7 +218,7 @@ func parseLosslessClawSettings(raw []byte) (LosslessClawSettings, error) {
 		return s, err
 	}
 	if s.Version != "" && !isSupportedLosslessClawVersion(s.Version) {
-		return s, fmt.Errorf("version must be one of: 1.0.0, 1.1.0")
+		return s, fmt.Errorf("version must be one of: 1.0.0, 1.1.0, 1.1.1, 1.2.0, 1.3.0")
 	}
 	if s.ContextThreshold != nil && (*s.ContextThreshold < 0 || *s.ContextThreshold > 1) {
 		return s, fmt.Errorf("context_threshold must be between 0 and 1")

@@ -50,7 +50,7 @@ export default function ContextEngineSettingsEditor({
   isSaving,
 }: Props) {
   const [draftEngine, setDraftEngine] = useState<"" | "legacy" | "lossless-claw">(engine);
-  const [losslessVersion, setLosslessVersion] = useState<"" | "1.0.0" | "1.1.0">(losslessClaw.version ?? "");
+  const [losslessVersion, setLosslessVersion] = useState<"" | NonNullable<LosslessClawSettings["version"]>>(losslessClaw.version ?? "");
   const [resetMode, setResetMode] = useState<"" | "daily" | "idle">(sessionReset.mode ?? "");
   const [resetIdleMinutes, setResetIdleMinutes] = useState(
     sessionReset.idle_minutes != null ? String(sessionReset.idle_minutes) : "",
@@ -242,14 +242,18 @@ export default function ContextEngineSettingsEditor({
           <>
             <div>
               <label className="block text-xs text-gray-500 mb-1">Lossless-claw Release</label>
-              <select value={losslessVersion} onChange={(e) => setLosslessVersion(e.target.value as "" | "1.0.0" | "1.1.0")} className={inputCls}>
+              <select value={losslessVersion} onChange={(e) => setLosslessVersion(e.target.value as "" | NonNullable<LosslessClawSettings["version"]>)} className={inputCls}>
                 <option value="">
                   {effectiveLosslessClaw?.version ? `Inherit (${effectiveLosslessClaw.version})` : "Default (1.0.0)"}
                 </option>
                 <option value="1.0.0">1.0.0</option>
                 <option value="1.1.0">1.1.0</option>
+                <option value="1.1.1">1.1.1</option>
+                <option value="1.2.0">1.2.0</option>
+                <option value="1.3.0">1.3.0</option>
               </select>
               <p className="mt-1 text-xs text-gray-500">Pinned per agent or globally; Claworc only offers releases explicitly approved in its control plane.</p>
+              <p className="mt-1 text-xs text-gray-500">Releases 1.1.1 and newer require OpenClaw 2026.9.2 or newer. Verify the agent version before upgrading.</p>
             </div>
             <div className="grid grid-cols-2 gap-4">
               <div>
