@@ -42,7 +42,6 @@ func (m *mockOrch) GetInstanceStatus(_ context.Context, _ string) (string, error
 	return "running", nil
 }
 func (m *mockOrch) GetInstanceImageInfo(_ context.Context, _ string) (string, error) { return "", nil }
-func (m *mockOrch) UpdateInstanceConfig(_ context.Context, _, _ string) error        { return nil }
 func (m *mockOrch) CloneVolumes(_ context.Context, _, _ string) error                { return nil }
 func (m *mockOrch) ConfigureSSHAccess(_ context.Context, _ uint, _ string) error     { return nil }
 func (m *mockOrch) GetSSHAddress(_ context.Context, _ uint) (string, int, error)     { return "", 0, nil }
@@ -97,6 +96,15 @@ func setupTestDB(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("open test db: %v", err)
+	}
+	// Pin the pool to a single connection. The backup goroutine writes the
+	// final status while the test goroutine polls the same row; with two
+	// pooled connections on a shared-cache in-memory DB, SQLite's table-level
+	// locking makes the UPDATE fail with SQLITE_LOCKED ("database table is
+	// locked: backups"), which busy_timeout never retries, so the row stays
+	// "running" and the poll times out.
+	if sqlDB, err := database.DB.DB(); err == nil {
+		sqlDB.SetMaxOpenConns(1)
 	}
 	database.DB.AutoMigrate(&database.Instance{}, &database.Setting{}, &database.Backup{}, &database.BackupSchedule{})
 	// Pin the pool to one connection. cache=shared uses table-level locking and
@@ -442,10 +450,12 @@ func TestCreateFullBackup_DefaultPaths(t *testing.T) {
 	setupTestDB(t)
 	setupTestDataPath(t)
 
-	var capturedCmd []string
+	// The backup goroutine hands the command back over a channel so the
+	// test never reads a slice the goroutine is still writing.
+	captured := make(chan []string, 1)
 	orch := &mockOrch{
 		streamFn: func(_ context.Context, _ string, cmd []string, stdout io.Writer) (string, int, error) {
-			capturedCmd = cmd
+			captured <- cmd
 			stdout.Write([]byte("data"))
 			return "", 0, nil
 		},
@@ -457,12 +467,11 @@ func TestCreateFullBackup_DefaultPaths(t *testing.T) {
 	CreateFullBackup(context.Background(), orch, inst.Name, inst.ID, 0, "", nil)
 
 	// Wait for goroutine to start and capture the command
-	deadline := time.Now().Add(30 * time.Second)
-	for capturedCmd == nil {
-		if time.Now().After(deadline) {
-			t.Fatal("timeout waiting for command capture")
-		}
-		time.Sleep(50 * time.Millisecond)
+	var capturedCmd []string
+	select {
+	case capturedCmd = <-captured:
+	case <-time.After(30 * time.Second):
+		t.Fatal("timeout waiting for command capture")
 	}
 
 	// Default paths should resolve to /home/claworc

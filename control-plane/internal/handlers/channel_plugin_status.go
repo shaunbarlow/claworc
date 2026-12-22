@@ -7,7 +7,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/gluk-w/claworc/control-plane/internal/sshproxy"
+	"github.com/gluk-w/claworc/control-plane/internal/agentshim/openclawnative"
 	"github.com/gluk-w/claworc/control-plane/internal/utils"
 	gossh "golang.org/x/crypto/ssh"
 )
@@ -210,7 +210,7 @@ type openclawExecResult struct {
 func execOpenclawBounded(client *gossh.Client, timeout time.Duration, args ...string) (res openclawExecResult, timedOut bool) {
 	done := make(chan openclawExecResult, 1)
 	go func() {
-		stdout, stderr, code, err := sshproxy.NewSSHInstance(client).
+		stdout, stderr, code, err := openclawnative.NewSSHInstance(client).
 			ExecOpenclaw(context.Background(), args...)
 		done <- openclawExecResult{stdout: stdout, stderr: stderr, code: code, err: err}
 	}()

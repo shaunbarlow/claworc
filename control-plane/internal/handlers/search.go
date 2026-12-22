@@ -7,8 +7,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gluk-w/claworc/control-plane/internal/agentshim/openclawnative"
 	"github.com/gluk-w/claworc/control-plane/internal/database"
-	"github.com/gluk-w/claworc/control-plane/internal/sshproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/utils"
 )
 
@@ -156,7 +156,7 @@ func searchPluginPresent(stdout, pluginID string) (present bool, known bool) {
 // EnsureChannelPluginInstalled. Returns installed=true only when this call
 // actually performed a fresh install, so the caller knows a gateway restart
 // is needed to make the agent discover it.
-func ensureSearchPluginInstalled(ctx context.Context, agent sshproxy.Instance, name, provider string) (installed bool) {
+func ensureSearchPluginInstalled(ctx context.Context, agent openclawnative.Instance, name, provider string) (installed bool) {
 	spec, ok := searchProviderPluginSpecs[provider]
 	if !ok {
 		return false
@@ -200,7 +200,7 @@ func ensureSearchPluginInstalled(ctx context.Context, agent sshproxy.Instance, n
 //	... For plain strings, omit --strict-json.
 //
 // That is how tools.web.search.provider silently never got written.
-func searchConfigSet(ctx context.Context, agent sshproxy.Instance, name, what, path, value string, extraArgs ...string) bool {
+func searchConfigSet(ctx context.Context, agent openclawnative.Instance, name, what, path, value string, extraArgs ...string) bool {
 	args := append([]string{"config", "set", path, value}, extraArgs...)
 	_, stderr, code, err := agent.ExecOpenclaw(ctx, args...)
 	if err != nil {
@@ -224,7 +224,7 @@ func searchConfigSet(ctx context.Context, agent sshproxy.Instance, name, what, p
 //
 // Returns whether the path is now clear: an absent path counts as success,
 // since the caller only wants it gone.
-func searchConfigUnset(ctx context.Context, agent sshproxy.Instance, name, path string) bool {
+func searchConfigUnset(ctx context.Context, agent openclawnative.Instance, name, path string) bool {
 	_, stderr, code, err := agent.ExecOpenclaw(ctx, "config", "unset", path)
 	if err != nil {
 		log.Printf("search-config: %s: unset %s: %v", name, path, err)
@@ -252,7 +252,7 @@ func searchConfigUnset(ctx context.Context, agent sshproxy.Instance, name, path 
 //
 // Nothing here carries the API key; it reaches the agent only as the
 // BRAVE_API_KEY container env var (see buildSearchConfig for why).
-func applySearchConfig(ctx context.Context, agent sshproxy.Instance, name string, inst *database.Instance) {
+func applySearchConfig(ctx context.Context, agent openclawnative.Instance, name string, inst *database.Instance) {
 	name = utils.SanitizeForLog(name)
 	provider, webSearchCfg, ok := buildSearchConfig(inst)
 
@@ -308,7 +308,7 @@ func pushSearchConfig(instanceID uint, name string) {
 		if err := database.DB.First(&inst, instanceID).Error; err != nil {
 			return
 		}
-		applySearchConfig(ctx, sshproxy.NewSSHInstance(sshClient), name, &inst)
+		applySearchConfig(ctx, openclawnative.NewSSHInstance(sshClient), name, &inst)
 	}()
 }
 

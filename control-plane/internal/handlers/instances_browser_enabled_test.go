@@ -15,8 +15,7 @@ import (
 
 // nonLegacyInstance creates a running instance on the on-demand browser
 // layout. createTestInstance leaves ContainerImage empty, which
-// IsLegacyEmbedded treats as legacy, so tests for the browser_enabled gate
-// must set a real agent image.
+// IsLegacyEmbedded treats as legacy, so on-demand tests must set a real agent image.
 func nonLegacyInstance(t *testing.T, name, display string) database.Instance {
 	t.Helper()
 	inst := createTestInstance(t, name, display)
@@ -52,75 +51,11 @@ func (stubBridge) VNCDialer(context.Context, uint) (func(context.Context, string
 	return nil, fmt.Errorf("stub")
 }
 func (stubBridge) TestConnection(context.Context, uint) (string, error) { return "", nil }
-func (stubBridge) Reconnect(context.Context, uint) error               { return nil }
-func (stubBridge) Touch(uint)                                          {}
+func (stubBridge) Reconnect(context.Context, uint) error                { return nil }
+func (stubBridge) Touch(uint)                                           {}
 
-func TestSetBrowserEnabled_DisableAndReenable(t *testing.T) {
-	setupTestDB(t)
-	inst := nonLegacyInstance(t, "bot-ben1", "Ben1")
-	user := createTestUser(t, "admin")
-
-	// Disable.
-	w := httptest.NewRecorder()
-	SetBrowserEnabled(w, buildJSONRequest(t, "PATCH", "/api/v1/instances/{id}/browser-enabled", user,
-		map[string]string{"id": fmt.Sprintf("%d", inst.ID)}, `{"browser_enabled": false}`))
-	if w.Code != http.StatusOK {
-		t.Fatalf("disable: status %d body=%s", w.Code, w.Body.String())
-	}
-	var row database.Instance
-	if err := database.DB.First(&row, inst.ID).Error; err != nil {
-		t.Fatalf("reload: %v", err)
-	}
-	if row.BrowserEnabled {
-		t.Errorf("BrowserEnabled = true after disable, want false")
-	}
-
-	// Re-enable.
-	w = httptest.NewRecorder()
-	SetBrowserEnabled(w, buildJSONRequest(t, "PATCH", "/api/v1/instances/{id}/browser-enabled", user,
-		map[string]string{"id": fmt.Sprintf("%d", inst.ID)}, `{"browser_enabled": true}`))
-	if w.Code != http.StatusOK {
-		t.Fatalf("enable: status %d body=%s", w.Code, w.Body.String())
-	}
-	if err := database.DB.First(&row, inst.ID).Error; err != nil {
-		t.Fatalf("reload: %v", err)
-	}
-	if !row.BrowserEnabled {
-		t.Errorf("BrowserEnabled = false after re-enable, want true")
-	}
-}
-
-func TestSetBrowserEnabled_LegacyRejected(t *testing.T) {
-	setupTestDB(t)
-	// Empty container image → legacy embedded layout; the gate doesn't apply.
-	inst := createTestInstance(t, "bot-ben2", "Ben2")
-	user := createTestUser(t, "admin")
-
-	w := httptest.NewRecorder()
-	SetBrowserEnabled(w, buildJSONRequest(t, "PATCH", "/api/v1/instances/{id}/browser-enabled", user,
-		map[string]string{"id": fmt.Sprintf("%d", inst.ID)}, `{"browser_enabled": false}`))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status %d, want 400; body=%s", w.Code, w.Body.String())
-	}
-}
-
-func TestSetBrowserEnabled_MissingBodyRejected(t *testing.T) {
-	setupTestDB(t)
-	inst := nonLegacyInstance(t, "bot-ben3", "Ben3")
-	user := createTestUser(t, "admin")
-
-	w := httptest.NewRecorder()
-	SetBrowserEnabled(w, buildJSONRequest(t, "PATCH", "/api/v1/instances/{id}/browser-enabled", user,
-		map[string]string{"id": fmt.Sprintf("%d", inst.ID)}, `{}`))
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("status %d, want 400; body=%s", w.Code, w.Body.String())
-	}
-}
-
-// TestBrowserStatus_DisabledGate verifies the per-instance gate is what emits
-// "disabled" — the bridge is present (stub), so without the gate the state
-// would be "stopped".
-func TestBrowserStatus_DisabledGate(t *testing.T) {
+// A false migration marker must not disable an on-demand browser.
+func TestBrowserStatus_IgnoresMigrationMarker(t *testing.T) {
 	setupTestDB(t)
 	// setupTestDB migrates only the core tables; the enabled/"stopped" branch
 	// of BrowserStatus queries browser_sessions.
@@ -148,7 +83,7 @@ func TestBrowserStatus_DisabledGate(t *testing.T) {
 		t.Errorf("state = %v, want stopped", got)
 	}
 
-	// Disabled → "disabled".
+	// A false marker still yields "stopped".
 	if err := database.DB.Model(&inst).Update("browser_enabled", false).Error; err != nil {
 		t.Fatalf("disable: %v", err)
 	}
@@ -157,32 +92,60 @@ func TestBrowserStatus_DisabledGate(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("status %d body=%s", w.Code, w.Body.String())
 	}
-	if got := parseResponse(t, w)["state"]; got != "disabled" {
-		t.Errorf("state = %v, want disabled", got)
+	if got := parseResponse(t, w)["state"]; got != "stopped" {
+		t.Errorf("state = %v, want stopped", got)
 	}
 }
 
-// TestDesktopProxy_DisabledReturns409 verifies the desktop proxy refuses with
-// a non-retryable status instead of trying to spawn a session.
-func TestDesktopProxy_DisabledReturns409(t *testing.T) {
+// recordingBridge proves requests reach provisioning with an old false marker.
+type recordingBridge struct {
+	stubBridge
+	calls              int
+	instanceID, userID uint
+}
+
+func (b *recordingBridge) EnsureSession(_ context.Context, instanceID, userID uint) error {
+	b.calls++
+	b.instanceID, b.userID = instanceID, userID
+	return nil
+}
+
+func TestBrowserOnDemand_IgnoresMigrationMarker(t *testing.T) {
 	setupTestDB(t)
+	if err := database.DB.AutoMigrate(&database.BrowserSession{}); err != nil {
+		t.Fatal(err)
+	}
 	inst := nonLegacyInstance(t, "bot-ben5", "Ben5")
 	if err := database.DB.Model(&inst).Update("browser_enabled", false).Error; err != nil {
-		t.Fatalf("disable: %v", err)
+		t.Fatal(err)
 	}
 	user := createTestUser(t, "admin")
-
+	bridge := &recordingBridge{}
+	prev := BrowserBridgeRef
+	BrowserBridgeRef = bridge
+	t.Cleanup(func() { BrowserBridgeRef = prev })
+	params := map[string]string{"id": fmt.Sprint(inst.ID), "*": "websockify"}
 	w := httptest.NewRecorder()
-	DesktopProxy(w, buildRequest(t, "GET", "/api/v1/instances/{id}/desktop/websockify", user,
-		map[string]string{"id": fmt.Sprintf("%d", inst.ID), "*": "websockify"}))
-	if w.Code != http.StatusConflict {
-		t.Fatalf("status %d, want 409; body=%s", w.Code, w.Body.String())
+	BrowserStart(w, buildRequest(t, http.MethodPost, "/api/v1/instances/{id}/browser/start", user, params))
+	if w.Code != http.StatusOK {
+		t.Fatalf("start: status %d body=%s", w.Code, w.Body.String())
+	}
+	if got := parseResponse(t, w)["state"]; got != "stopped" {
+		t.Fatalf("start state = %v", got)
+	}
+	if bridge.calls != 1 || bridge.instanceID != inst.ID || bridge.userID != user.ID {
+		t.Fatalf("start provisioning: calls=%d instance=%d user=%d", bridge.calls, bridge.instanceID, bridge.userID)
+	}
+	w = httptest.NewRecorder()
+	DesktopProxy(w, buildRequest(t, http.MethodGet, "/api/v1/instances/{id}/desktop/websockify", user, params))
+	// The stub dialer deliberately fails after provisioning.
+	if w.Code != http.StatusBadGateway || bridge.calls != 2 {
+		t.Fatalf("desktop: status %d calls=%d body=%s", w.Code, bridge.calls, w.Body.String())
 	}
 }
 
-// TestCloneInstance_CopiesBrowserEnabled verifies the GORM default:true
-// workaround: a disabled source must produce a disabled clone.
-func TestCloneInstance_CopiesBrowserEnabled(t *testing.T) {
+// Cloning an old false marker produces an on-demand clone with the default marker.
+func TestCloneInstance_OldBrowserMarkerDefaultsToOnDemand(t *testing.T) {
 	cloneSetup(t)
 
 	src := nonLegacyInstance(t, "bot-ben6", "Ben6")
@@ -202,7 +165,7 @@ func TestCloneInstance_CopiesBrowserEnabled(t *testing.T) {
 	if err := database.DB.First(&dst, dstID).Error; err != nil {
 		t.Fatalf("load dst: %v", err)
 	}
-	if dst.BrowserEnabled {
-		t.Errorf("BrowserEnabled = true on clone, want false")
+	if !dst.BrowserEnabled {
+		t.Errorf("BrowserEnabled = false on clone, want true")
 	}
 }

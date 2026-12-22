@@ -15,10 +15,11 @@ type (
 	TeamMember         = models.TeamMember
 	TeamProvider       = models.TeamProvider
 	BrowserSession     = models.BrowserSession
+	BrowserPasskey     = models.BrowserPasskey
 	ProviderModel      = models.ProviderModel
 	ProviderModelCost  = models.ProviderModelCost
 	LLMProvider        = models.LLMProvider
-	LLMGatewayKey      = models.LLMGatewayKey
+	LLMProxyKey        = models.LLMProxyKey
 	LLMRequestLog      = models.LLMRequestLog
 	Setting            = models.Setting
 	User               = models.User
@@ -37,7 +38,13 @@ type (
 	WebhookLog         = models.WebhookLog
 	SharedSecretSet    = models.SharedSecretSet
 	SecretGrant        = models.SecretGrant
+	ComposioConnection = models.ComposioConnection
+	ComposioAuthConfig = models.ComposioAuthConfig
 )
+
+// AgentTypeOpenClaw re-exports the implicit agent type of pre-shim rows
+// (empty Instance.AgentType). See Instance.EffectiveAgentType.
+const AgentTypeOpenClaw = models.AgentTypeOpenClaw
 
 // Helper re-exports keep `database.ParseTeamIDs(...)` etc. working for
 // existing callers. The implementations live in the models package.

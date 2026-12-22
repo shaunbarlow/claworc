@@ -16,6 +16,7 @@ import (
 	"log"
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"golang.org/x/crypto/ssh"
@@ -97,7 +98,7 @@ type TunnelManager struct {
 	cancel       context.CancelFunc
 	healthCancel context.CancelFunc
 
-	llmGatewayAddr string // local address of the LLM gateway (set by SetLLMGatewayAddr)
+	internalProxyAddr string // local address of the internal proxy (set by SetInternalProxyAddr)
 
 	// cdpDialProvider, when set, lets the reconciler ask "should this instance
 	// get a CDP agent-listener tunnel?" once per StartTunnelsForInstance. ok=true
@@ -112,6 +113,16 @@ type TunnelManager struct {
 	// spawning a new session. Returning false means the browser pod is not
 	// running — a normal idle state for on-demand CDP, not a failure.
 	cdpHealthProbe CDPHealthProbe
+
+	// gatewayTunnelPredicate, when set, lets the reconciler ask "should this
+	// instance get the OpenClaw gateway reverse tunnel?" — the tunnel is
+	// meaningless for non-OpenClaw agent types. nil means every instance gets
+	// one (backward compatible).
+	gatewayTunnelPredicate GatewayTunnelPredicate
+
+	// ensureMu serializes EnsureReverseTunnel so concurrent callers for the
+	// same port share one tunnel.
+	ensureMu sync.Mutex
 }
 
 // CDPDialProvider is the hook used by the reconciler to discover non-legacy
@@ -122,6 +133,11 @@ type CDPDialProvider func(ctx context.Context, instanceID uint) (DialFunc, bool)
 // running for instanceID. It MUST NOT spawn or mutate state — it is called
 // from the tunnel health checker.
 type CDPHealthProbe func(ctx context.Context, instanceID uint) bool
+
+// GatewayTunnelPredicate reports whether an instance should get the OpenClaw
+// gateway reverse tunnel (true for the "openclaw" agent type). Keeps this
+// package free of agent knowledge — the caller injects the type lookup.
+type GatewayTunnelPredicate func(instanceID uint) bool
 
 // NewTunnelManager creates a new TunnelManager that uses the given SSHManager
 // for obtaining SSH connections to instances.
@@ -134,11 +150,11 @@ func NewTunnelManager(sshMgr *SSHManager) *TunnelManager {
 	}
 }
 
-// SetLLMGatewayAddr sets the local address of the LLM gateway for agent-listener tunnels.
+// SetInternalProxyAddr sets the local address of the internal proxy for agent-listener tunnels.
 // Call this before the background tunnel manager starts reconciling.
-func (tm *TunnelManager) SetLLMGatewayAddr(addr string) {
+func (tm *TunnelManager) SetInternalProxyAddr(addr string) {
 	tm.mu.Lock()
-	tm.llmGatewayAddr = addr
+	tm.internalProxyAddr = addr
 	tm.mu.Unlock()
 }
 
@@ -159,6 +175,15 @@ func (tm *TunnelManager) SetCDPDialProvider(p CDPDialProvider) {
 func (tm *TunnelManager) SetCDPHealthProbe(p CDPHealthProbe) {
 	tm.mu.Lock()
 	tm.cdpHealthProbe = p
+	tm.mu.Unlock()
+}
+
+// SetGatewayTunnelPredicate installs the hook used by StartTunnelsForInstance
+// to decide whether an instance gets the OpenClaw gateway reverse tunnel.
+// Pass nil to revert to the default behaviour (every instance gets one).
+func (tm *TunnelManager) SetGatewayTunnelPredicate(p GatewayTunnelPredicate) {
+	tm.mu.Lock()
+	tm.gatewayTunnelPredicate = p
 	tm.mu.Unlock()
 }
 
@@ -287,6 +312,36 @@ func (tm *TunnelManager) CreateReverseTunnel(ctx context.Context, instanceID uin
 	return boundPort, nil
 }
 
+// EnsureReverseTunnel returns the local port of an active reverse tunnel to
+// remotePort on the instance, creating one (with the given label) on demand.
+// Any existing active reverse tunnel to the same remote port is reused,
+// whatever its label (e.g. the legacy "Gateway" tunnel on 18789). Tunnels
+// created here are torn down with the instance's other tunnels and simply
+// recreated by the next call.
+func (tm *TunnelManager) EnsureReverseTunnel(ctx context.Context, instanceID uint, label string, remotePort int) (int, error) {
+	tm.ensureMu.Lock()
+	defer tm.ensureMu.Unlock()
+
+	tm.mu.RLock()
+	for _, t := range tm.tunnels[instanceID] {
+		if t.Config.Type == TunnelTypeReverse && t.Config.RemotePort == remotePort && t.Status == "active" {
+			port := t.LocalPort
+			tm.mu.RUnlock()
+			return port, nil
+		}
+	}
+	tm.mu.RUnlock()
+
+	// Detached from the request ctx: the tunnel outlives the request that
+	// created it (StopTunnelsForInstance cancels it).
+	port, err := tm.CreateReverseTunnel(context.WithoutCancel(ctx), instanceID, label, remotePort, 0)
+	if err != nil {
+		return 0, fmt.Errorf("create %s tunnel for instance %d: %w", label, instanceID, err)
+	}
+	log.Printf("%s tunnel for instance %d: localhost:%d -> agent:%d", label, instanceID, port, remotePort)
+	return port, nil
+}
+
 // CreateTunnelForVNC creates a reverse tunnel for the agent's VNC/Selkies service (port 3000),
 // identified by instance ID.
 func (tm *TunnelManager) CreateTunnelForVNC(ctx context.Context, instanceID uint) (int, error) {
@@ -354,11 +409,11 @@ func (tm *TunnelManager) StartTunnelsForInstance(ctx context.Context, instanceID
 	if !needsRecreation {
 		// Healthy: ensure missing optional tunnels (LLMProxy, CDP) are created.
 		tm.mu.RLock()
-		llmAddr := tm.llmGatewayAddr
+		internalAddr := tm.internalProxyAddr
 		hasLLMProxy := false
 		hasCDP := false
 		for _, t := range tm.tunnels[instanceID] {
-			if t.Label == "LLMProxy" && t.Status == "active" {
+			if t.Label == "InternalProxy" && t.Status == "active" {
 				hasLLMProxy = true
 			}
 			// CDP "idle" means the listener is alive but the browser pod is
@@ -368,13 +423,13 @@ func (tm *TunnelManager) StartTunnelsForInstance(ctx context.Context, instanceID
 			}
 		}
 		tm.mu.RUnlock()
-		if llmAddr != "" && !hasLLMProxy {
+		if internalAddr != "" && !hasLLMProxy {
 			var agentPort int
-			fmt.Sscanf(llmAddr, "127.0.0.1:%d", &agentPort)
+			fmt.Sscanf(internalAddr, "127.0.0.1:%d", &agentPort)
 			if agentPort == 0 {
 				agentPort = 40001
 			}
-			if err := tm.CreateAgentListenerTunnel(ctx, instanceID, "LLMProxy", agentPort, llmAddr); err != nil {
+			if err := tm.CreateAgentListenerTunnel(ctx, instanceID, "InternalProxy", agentPort, internalAddr); err != nil {
 				log.Printf("Failed to create LLM proxy tunnel for instance %d: %v", instanceID, err)
 			}
 		}
@@ -414,24 +469,30 @@ func (tm *TunnelManager) StartTunnelsForInstance(ctx context.Context, instanceID
 		}
 	}
 
-	// Create Gateway tunnel
-	_, err = tm.CreateTunnelForGateway(ctx, instanceID, 0)
-	if err != nil {
-		log.Printf("Failed to create Gateway tunnel for instance %d: %v", instanceID, err)
+	// Create Gateway tunnel — only for instances whose agent type actually
+	// serves the OpenClaw gateway (predicate injected by main; nil = all).
+	tm.mu.RLock()
+	gatewayPredicate := tm.gatewayTunnelPredicate
+	tm.mu.RUnlock()
+	if gatewayPredicate == nil || gatewayPredicate(instanceID) {
+		_, err = tm.CreateTunnelForGateway(ctx, instanceID, 0)
+		if err != nil {
+			log.Printf("Failed to create Gateway tunnel for instance %d: %v", instanceID, err)
+		}
 	}
 
-	// Create LLM proxy agent-listener tunnel if gateway is configured
+	// Create LLM proxy agent-listener tunnel if the internal proxy is configured
 	tm.mu.RLock()
-	llmAddr := tm.llmGatewayAddr
+	internalAddr := tm.internalProxyAddr
 	tm.mu.RUnlock()
-	if llmAddr != "" {
-		// Extract port from the LLM gateway address for use as the agent-side port
+	if internalAddr != "" {
+		// Extract port from the internal proxy address for use as the agent-side port
 		var agentPort int
-		fmt.Sscanf(llmAddr, "127.0.0.1:%d", &agentPort)
+		fmt.Sscanf(internalAddr, "127.0.0.1:%d", &agentPort)
 		if agentPort == 0 {
 			agentPort = 40001
 		}
-		if err := tm.CreateAgentListenerTunnel(ctx, instanceID, "LLMProxy", agentPort, llmAddr); err != nil {
+		if err := tm.CreateAgentListenerTunnel(ctx, instanceID, "InternalProxy", agentPort, internalAddr); err != nil {
 			log.Printf("Failed to create LLM proxy tunnel for instance %d: %v", instanceID, err)
 		}
 	}
@@ -491,13 +552,75 @@ func (tm *TunnelManager) StopTunnelsForInstance(instanceID uint) error {
 
 	for _, t := range tunnels {
 		t.cancel()
-		if t.listener != nil {
-			t.listener.Close()
-		}
+	}
+	if stuck := closeTunnelListeners(tunnels, closeListenersTimeout); stuck > 0 {
+		log.Printf("Instance %d: %d/%d tunnel listeners did not close within %s; "+
+			"the SSH connection is unresponsive, they are freed when it closes",
+			instanceID, stuck, len(tunnels), closeListenersTimeout)
 	}
 
 	log.Printf("Stopped %d tunnels for instance %d", len(tunnels), instanceID)
 	return nil
+}
+
+// closeListenersTimeout bounds how long tunnel teardown waits on listener
+// closes before giving up on them.
+const closeListenersTimeout = 5 * time.Second
+
+// closeTunnelListeners closes each tunnel's listener and returns how many were
+// still not closed when timeout elapsed.
+//
+// ssh.tcpListener.Close is not a local operation: it sends a
+// cancel-tcpip-forward global request with wantReply=true, which takes the
+// mux's globalSentMu and blocks waiting for the reply (x/crypto/ssh
+// tcpip.go:360 → mux.go:143). Against a half-open connection that reply never
+// arrives, so the close parks forever *holding* the mutex and every later
+// global request on that client queues behind it.
+//
+// Closing serially therefore wedges the caller on the first dead listener.
+// StopTunnelsForInstance sits on the instance-delete path, so that hang
+// propagates all the way out to the HTTP handler, which never returns.
+//
+// Each close runs on its own goroutine so one dead listener cannot block the
+// rest, and we wait only in aggregate. Goroutines still parked when we give up
+// are released once the connection itself is closed — which the bounded
+// keepalive probe does on the next tick (see probeAlive).
+func closeTunnelListeners(tunnels []*ActiveTunnel, timeout time.Duration) int {
+	var wg sync.WaitGroup
+	var closed atomic.Int32
+	total := 0
+
+	for _, t := range tunnels {
+		if t.listener == nil {
+			continue
+		}
+		total++
+		wg.Add(1)
+		go func(l net.Listener) {
+			defer wg.Done()
+			l.Close()
+			closed.Add(1)
+		}(t.listener)
+	}
+	if total == 0 {
+		return 0
+	}
+
+	done := make(chan struct{})
+	go func() {
+		wg.Wait()
+		close(done)
+	}()
+
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+
+	select {
+	case <-done:
+		return 0
+	case <-timer.C:
+		return total - int(closed.Load())
+	}
 }
 
 // StopAll closes all tunnels for all instances. Used during shutdown.
@@ -513,14 +636,19 @@ func (tm *TunnelManager) StopAll() {
 	tm.mu.Unlock()
 
 	count := 0
+	var all []*ActiveTunnel
 	for _, tunnels := range allTunnels {
 		for _, t := range tunnels {
 			t.cancel()
-			if t.listener != nil {
-				t.listener.Close()
-			}
+			all = append(all, t)
 			count++
 		}
+	}
+	// Same bound as the per-instance path: shutdown must not block on a dead
+	// connection's listener close.
+	if stuck := closeTunnelListeners(all, closeListenersTimeout); stuck > 0 {
+		log.Printf("Shutdown: %d/%d tunnel listeners did not close within %s",
+			stuck, count, closeListenersTimeout)
 	}
 
 	log.Printf("Stopped all SSH tunnels (%d total)", count)

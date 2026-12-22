@@ -7,6 +7,7 @@ import (
 
 	"github.com/gluk-w/claworc/control-plane/internal/analytics"
 	"github.com/gluk-w/claworc/control-plane/internal/database"
+	"github.com/gluk-w/claworc/control-plane/internal/outboundproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/utils"
 )
 
@@ -18,6 +19,7 @@ var fixedEncryptedSettings = map[string]bool{
 	"openbao_root_token":       true,
 	"openbao_unseal_key":       true,
 	"openbao_admin_token":      true,
+	"composio_api_key":         true,
 }
 
 // plainSettings are returned as-is (not encrypted).
@@ -114,6 +116,22 @@ func settingsToResponse(raw map[string]string) map[string]interface{} {
 
 	// Named OpenBao shared secret sets (admin-managed; see openbao_shared_sets.go).
 	result["openbao_shared_sets"] = listSharedSecretSetNames()
+
+	// Global outbound proxy — stored encrypted, password masked on the way out.
+	result[outboundproxy.SettingKey] = outboundproxy.MaskEncrypted(raw[outboundproxy.SettingKey])
+
+	// Per-agent-type default images (non-OpenClaw types; OpenClaw keeps the
+	// plain default_agent_image setting above).
+	{
+		var m map[string]string
+		if raw["default_agent_images"] != "" {
+			json.Unmarshal([]byte(raw["default_agent_images"]), &m)
+		}
+		if m == nil {
+			m = map[string]string{}
+		}
+		result["default_agent_images"] = m
+	}
 
 	// Global pod placement settings
 	for _, k := range []string{"default_pod_annotations", "default_node_selector", "default_service_account_annotations"} {
@@ -233,6 +251,22 @@ func UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			prev, _ := database.GetSetting("default_search_provider")
 			if strVal != prev {
 				searchChanged = true
+			}
+		}
+	}
+
+	// Handle composio_api_key (fixed encrypted)
+	if v, ok := raw["composio_api_key"]; ok {
+		if strVal, ok := v.(string); ok {
+			if strVal != "" {
+				encrypted, err := utils.Encrypt(strVal)
+				if err != nil {
+					writeError(w, http.StatusInternalServerError, "Failed to encrypt API key")
+					return
+				}
+				database.SetSetting("composio_api_key", encrypted)
+			} else {
+				database.SetSetting("composio_api_key", "")
 			}
 		}
 	}
@@ -432,10 +466,31 @@ func UpdateSettings(w http.ResponseWriter, r *http.Request) {
 		database.SetSetting("default_memory_settings", string(b))
 	}
 
-	// Handle pod placement + service/port settings (stored as JSON strings)
+	// Handle default_proxy_url (encrypted). Echoing back the masked value is a
+	// no-op; a real change restarts every running instance that inherits it.
+	proxyChanged := false
+	if v, ok := raw[outboundproxy.SettingKey]; ok {
+		strVal, _ := v.(string)
+		existing, _ := database.GetSetting(outboundproxy.SettingKey)
+		enc, changed, err := outboundproxy.PrepareUpdate(strVal, existing)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if changed {
+			if err := database.SetSetting(outboundproxy.SettingKey, enc); err != nil {
+				writeError(w, http.StatusInternalServerError, "Failed to save proxy setting")
+				return
+			}
+			proxyChanged = true
+		}
+	}
+
+	// Handle pod placement + service/port settings and the per-agent-type
+	// default image map (stored as JSON strings)
 	for _, key := range []string{
 		"default_pod_annotations", "default_node_selector", "default_tolerations",
-		"default_service_account_annotations", "default_ports",
+		"default_service_account_annotations", "default_ports", "default_agent_images",
 	} {
 		if v, ok := raw[key]; ok {
 			b, err := json.Marshal(v)
@@ -449,7 +504,8 @@ func UpdateSettings(w http.ResponseWriter, r *http.Request) {
 
 	// Handle remaining plain settings
 	for key, val := range raw {
-		if key == "default_models" || key == "brave_api_key" || key == "env_vars_set" || key == "env_vars_unset" {
+		if key == "default_models" || key == "brave_api_key" || key == "composio_api_key" || key == "env_vars_set" || key == "env_vars_unset" ||
+			key == outboundproxy.SettingKey {
 			continue
 		}
 		if key == "connector_enabled" {
@@ -463,7 +519,7 @@ func UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			continue
 		}
 		if key == "default_pod_annotations" || key == "default_node_selector" || key == "default_tolerations" ||
-			key == "default_service_account_annotations" || key == "default_ports" {
+			key == "default_service_account_annotations" || key == "default_ports" || key == "default_agent_images" {
 			continue // handled above
 		}
 		// installation_id is read-only; never accept it on update.
@@ -502,6 +558,7 @@ func UpdateSettings(w http.ResponseWriter, r *http.Request) {
 	// the values (per-instance override, or caught by an earlier pass) is left
 	// alone rather than needlessly bounced.
 	var restartingInstances []restartTarget
+	restarting := map[uint]bool{}
 	if envVarsChanged {
 		touched := make([]string, 0, len(envSet)+len(envUnset))
 		for name := range envSet {
@@ -515,6 +572,7 @@ func UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			if !EnsureEnvPropagated(r.Context(), instances[i], callerID(r), touched...) {
 				continue
 			}
+			restarting[instances[i].ID] = true
 			restartingInstances = append(restartingInstances, restartTarget{
 				ID:          instances[i].ID,
 				Name:        instances[i].Name,
@@ -565,7 +623,8 @@ func UpdateSettings(w http.ResponseWriter, r *http.Request) {
 			// Claworc pinned has to be unset again (applySearchConfig's
 			// teardown branch). Skipping it left the agent pinned to a
 			// provider the operator had already turned off.
-			if EnsureEnvPropagated(r.Context(), instances[i], callerID(r), "BRAVE_API_KEY") {
+			if !restarting[instances[i].ID] && EnsureEnvPropagated(r.Context(), instances[i], callerID(r), "BRAVE_API_KEY") {
+				restarting[instances[i].ID] = true
 				restartingInstances = append(restartingInstances, restartTarget{
 					ID:          instances[i].ID,
 					Name:        instances[i].Name,
@@ -604,16 +663,39 @@ func UpdateSettings(w http.ResponseWriter, r *http.Request) {
 				}
 				// Explicit per-agent pins remain untouched when only the global
 				// default moved.
-				if loadLosslessClawSettings(instances[i].ContextEngineSettings).Version != "" {
+				if loadLosslessClawSettings(instances[i].ContextEngineSettings).Version != "" || restarting[instances[i].ID] {
 					continue
 				}
 				restartInstanceAsync(instances[i], callerID(r))
+				restarting[instances[i].ID] = true
 				restartingInstances = append(restartingInstances, restartTarget{
 					ID: instances[i].ID, Name: instances[i].Name, DisplayName: instances[i].DisplayName,
 				})
 			}
 		} else {
 			pushContextEngineConfigForRunningInstances()
+		}
+	}
+
+	// Proxy changes affect inheriting agents and their browser sessions. An
+	// already-scheduled recreate uses the freshly saved proxy settings too.
+	if proxyChanged {
+		var instances []database.Instance
+		database.DB.Find(&instances)
+		for i := range instances {
+			inst := instances[i]
+			if proxyModeOrDefault(inst.ProxyMode) != outboundproxy.ModeInherit {
+				continue
+			}
+			stopBrowserSessionAsync(inst.ID)
+			if restarting[inst.ID] {
+				continue
+			}
+			// The restart helper checks the live status, not the potentially stale DB status.
+			restartInstanceAsync(inst, callerID(r))
+			if inst.Status == "running" {
+				restartingInstances = append(restartingInstances, restartTarget{ID: inst.ID, Name: inst.Name, DisplayName: inst.DisplayName})
+			}
 		}
 	}
 

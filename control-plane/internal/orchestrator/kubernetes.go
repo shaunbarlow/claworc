@@ -13,7 +13,6 @@ import (
 
 	"github.com/gluk-w/claworc/control-plane/internal/config"
 	"github.com/gluk-w/claworc/control-plane/internal/database"
-	"github.com/gluk-w/claworc/control-plane/internal/sshproxy"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
@@ -40,11 +39,10 @@ const seLinuxMCSLevel = "s0:c0,c0"
 const instanceContainerName = "claworc-instance"
 
 type KubernetesOrchestrator struct {
-	clientset       kubernetes.Interface
-	restConfig      *rest.Config
-	available       bool
-	inCluster       bool
-	InstanceFactory sshproxy.InstanceFactory
+	clientset  kubernetes.Interface
+	restConfig *rest.Config
+	available  bool
+	inCluster  bool
 }
 
 func (k *KubernetesOrchestrator) Initialize(ctx context.Context) error {
@@ -712,10 +710,6 @@ func (k *KubernetesOrchestrator) GetContainerStats(ctx context.Context, name str
 		MemoryUsageBytes:   memBytes,
 		MemoryLimitBytes:   memLimit,
 	}, nil
-}
-
-func (k *KubernetesOrchestrator) UpdateInstanceConfig(ctx context.Context, name string, configJSON string) error {
-	return updateInstanceConfig(ctx, k.ExecInInstance, k.InstanceFactory, name, configJSON)
 }
 
 func (k *KubernetesOrchestrator) ExecInInstance(ctx context.Context, name string, cmd []string) (string, string, int, error) {

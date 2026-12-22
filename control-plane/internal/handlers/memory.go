@@ -11,9 +11,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gluk-w/claworc/control-plane/internal/agentshim/openclawnative"
 	"github.com/gluk-w/claworc/control-plane/internal/database"
 	"github.com/gluk-w/claworc/control-plane/internal/middleware"
-	"github.com/gluk-w/claworc/control-plane/internal/sshproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/utils"
 	"github.com/go-chi/chi/v5"
 )
@@ -315,7 +315,7 @@ func buildMemoryConfig(inst *database.Instance) map[string]interface{} {
 //
 // Best-effort: failures are logged; the config is re-pushed on the next
 // memory-affecting change.
-func applyMemoryConfig(ctx context.Context, agent sshproxy.Instance, name string, cfg map[string]interface{}) {
+func applyMemoryConfig(ctx context.Context, agent openclawnative.Instance, name string, cfg map[string]interface{}) {
 	payload, err := json.Marshal(cfg)
 	if err != nil {
 		log.Printf("memory-config: marshal for %s: %v", utils.SanitizeForLog(name), err)
@@ -354,7 +354,7 @@ func pushMemoryConfig(instanceID uint, name string) {
 		if err := database.DB.First(&inst, instanceID).Error; err != nil {
 			return
 		}
-		applyMemoryConfig(ctx, sshproxy.NewSSHInstance(sshClient), name, buildMemoryConfig(&inst))
+		applyMemoryConfig(ctx, openclawnative.NewSSHInstance(sshClient), name, buildMemoryConfig(&inst))
 	}()
 }
 

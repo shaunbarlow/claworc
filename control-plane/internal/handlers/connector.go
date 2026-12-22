@@ -9,12 +9,12 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gluk-w/claworc/control-plane/internal/agentshim/openclawnative"
 	"github.com/gluk-w/claworc/control-plane/internal/analytics"
 	"github.com/gluk-w/claworc/control-plane/internal/config"
 	"github.com/gluk-w/claworc/control-plane/internal/connectorprov"
 	"github.com/gluk-w/claworc/control-plane/internal/database"
 	"github.com/gluk-w/claworc/control-plane/internal/orchestrator"
-	"github.com/gluk-w/claworc/control-plane/internal/sshproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/taskmanager"
 	"github.com/gluk-w/claworc/control-plane/internal/utils"
 )
@@ -253,7 +253,7 @@ func buildConnectorMCPConfig(inst *database.Instance) (cfg map[string]interface{
 // opted back out, feature disabled, or the token was revoked). Mirrors
 // applySearchConfig's bidirectional reconcile pattern. Best-effort: failures
 // are logged, not returned, same as the rest of this integration.
-func applyConnectorMCPConfig(ctx context.Context, agent sshproxy.Instance, name string, inst *database.Instance) {
+func applyConnectorMCPConfig(ctx context.Context, agent openclawnative.Instance, name string, inst *database.Instance) {
 	name = utils.SanitizeForLog(name)
 	cfg, ok := buildConnectorMCPConfig(inst)
 	if !ok {
@@ -298,7 +298,7 @@ func pushConnectorMCPConfig(instanceID uint, name string) {
 			log.Printf("connector-mcp: %s: could not re-read instance %d: %v", utils.SanitizeForLog(name), instanceID, err)
 			return
 		}
-		applyConnectorMCPConfig(ctx, sshproxy.NewSSHInstance(sshClient), name, &inst)
+		applyConnectorMCPConfig(ctx, openclawnative.NewSSHInstance(sshClient), name, &inst)
 	}()
 }
 

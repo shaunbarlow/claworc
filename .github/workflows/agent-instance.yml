@@ -12,7 +12,7 @@ on:
   push:
     branches: [main]
     paths:
-      - 'agent/instance/**'
+      - 'agent/openclaw/**'
       - 'agent/tests/**'
       - 'Makefile'
       - '.github/workflows/agent-instance.yml'
@@ -110,7 +110,7 @@ jobs:
           CACHE_ARGS: --cache-from type=gha,scope=agent-instance-amd64 --cache-from type=gha,scope=agent-instance-arm64 --cache-to type=gha,mode=max,scope=agent-instance-amd64 --cache-to type=gha,mode=max,scope=agent-instance-arm64
 
       # Stable image build path disabled 2026-08-24 at Shaun's request.
-      # Builds from agent/instance/Dockerfile like the image above, so it
+      # Builds from agent/openclaw/Dockerfile like the image above, so it
       # lives here rather than in agent-browser.yml. Re-enable by
       # uncommenting once we're ready to resume nightly stable builds.
       # - name: Build, test, and push stable agent image

@@ -15,14 +15,16 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/gluk-w/claworc/control-plane/internal/agentshim"
 	"github.com/gluk-w/claworc/control-plane/internal/analytics"
 	"github.com/gluk-w/claworc/control-plane/internal/auth"
 	"github.com/gluk-w/claworc/control-plane/internal/backup"
+	"github.com/gluk-w/claworc/control-plane/internal/browserauthn"
 	"github.com/gluk-w/claworc/control-plane/internal/browserprov"
 	"github.com/gluk-w/claworc/control-plane/internal/config"
 	"github.com/gluk-w/claworc/control-plane/internal/database"
 	"github.com/gluk-w/claworc/control-plane/internal/handlers"
-	"github.com/gluk-w/claworc/control-plane/internal/llmgateway"
+	"github.com/gluk-w/claworc/control-plane/internal/internalproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/middleware"
 	"github.com/gluk-w/claworc/control-plane/internal/moderator"
 	"github.com/gluk-w/claworc/control-plane/internal/modwiring"
@@ -31,6 +33,7 @@ import (
 	"github.com/gluk-w/claworc/control-plane/internal/sshgateway"
 	"github.com/gluk-w/claworc/control-plane/internal/sshproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/sshterminal"
+	"github.com/gluk-w/claworc/control-plane/internal/startup"
 	"github.com/gluk-w/claworc/control-plane/internal/taskmanager"
 	"github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
@@ -82,8 +85,30 @@ func main() {
 	}
 	sshMgr := sshproxy.NewSSHManager(sshSigner, sshPublicKey)
 	handlers.SSHMgr = sshMgr
+	startup.StartLegacyBrowserMigration(context.Background(), sshMgr)
 	tunnelMgr := sshproxy.NewTunnelManager(sshMgr)
 	handlers.TunnelMgr = tunnelMgr
+	// The OpenClaw gateway WS tunnel is only used by the legacy native
+	// OpenClaw adapter (pre-shim images: chat, health and the Kanban
+	// moderator dial the gateway through it). Shim images reach everything
+	// through shim verbs; their control UI gets an on-demand tunnel. The LLM
+	// gateway agent-listener tunnel stays for ALL types (not gated here).
+	tunnelMgr.SetGatewayTunnelPredicate(func(instanceID uint) bool {
+		var inst database.Instance
+		if err := database.DB.First(&inst, instanceID).Error; err != nil {
+			return true // fail open — behave as before when the row is unreadable
+		}
+		if inst.EffectiveAgentType() != database.AgentTypeOpenClaw {
+			return false
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		client, err := agentshim.DefaultFactory().ForInstance(ctx, instanceID)
+		if err != nil {
+			return true
+		}
+		return client.Type() != agentshim.ShimAdapterType
+	})
 	log.Printf("SSH manager initialized (public key: %d bytes)", len(sshPublicKey))
 
 	// Init SSH audit logger
@@ -159,19 +184,24 @@ func main() {
 	taskMgr := taskmanager.New(taskmanager.Config{})
 	handlers.TaskMgr = taskMgr
 	backup.TaskMgr = taskMgr
-	reconcileStuckTasks()
+	startup.ReconcileStuckTasks()
 
-	// Register the private webhook trigger on the gateway mux before it
-	// binds. The gateway is reachable only from inside instances, so this
+	// Register the private webhook trigger on the internal proxy mux before it
+	// binds. The internal proxy is reachable only from inside instances, so this
 	// route is the inter-agent webhook surface authenticated by
 	// IsPrivate=true keys.
-	llmgateway.RegisterRoute("/webhooks/", handlers.PrivateWebhookTrigger)
+	internalproxy.RegisterRoute("/webhooks/", handlers.PrivateWebhookTrigger)
 
-	// Start LLM gateway (internal only, reachable via SSH agent-listener tunnel)
-	if err := llmgateway.Start(ctx, "127.0.0.1", config.Cfg.LLMGatewayPort); err != nil {
-		log.Printf("WARNING: LLM gateway failed to start: %v", err)
+	// Composio connections broker: lets instances reach Composio's REST API
+	// (authenticated by their CLAWORC_CONNECTION_SECRET) without holding the
+	// Composio API key. Same internal-only server / SSH tunnel as the LLM proxy.
+	internalproxy.RegisterRoute(internalproxy.ConnectionsPrefix, internalproxy.HandleConnections)
+
+	// Start internal proxy (internal only, reachable via SSH agent-listener tunnel)
+	if err := internalproxy.Start(ctx, "127.0.0.1", config.Cfg.InternalProxyPort); err != nil {
+		log.Printf("WARNING: internal proxy failed to start: %v", err)
 	}
-	tunnelMgr.SetLLMGatewayAddr(fmt.Sprintf("127.0.0.1:%d", config.Cfg.LLMGatewayPort))
+	tunnelMgr.SetInternalProxyAddr(fmt.Sprintf("127.0.0.1:%d", config.Cfg.InternalProxyPort))
 
 	// Configure SSH manager with orchestrator for automatic reconnection
 	if orch := orchestrator.Get(); orch != nil {
@@ -202,20 +232,6 @@ func main() {
 		}
 	}
 
-	// Build InstanceFactory: resolves an active SSH connection by instance name.
-	instanceFactory := func(fctx context.Context, name string) (sshproxy.Instance, error) {
-		var inst database.Instance
-		if err := database.DB.Where("name = ?", name).First(&inst).Error; err != nil {
-			return nil, fmt.Errorf("instance not found: %s", name)
-		}
-		client, err := sshMgr.WaitForSSH(fctx, inst.ID, 120*time.Second)
-		if err != nil {
-			return nil, err
-		}
-		return sshproxy.NewSSHInstance(client), nil
-	}
-	orchestrator.SetInstanceFactory(instanceFactory)
-
 	// On-demand browser bridge. Wired before the tunnel reconciler so the CDP
 	// dial provider returns a usable closure for non-legacy instances during
 	// the very first reconcile pass.
@@ -227,6 +243,13 @@ func main() {
 		handlers.BrowserStopper = browserprov.StopperAdapter{Provider: provider}
 		handlers.BrowserMigrator = browserprov.NewMigrator(taskMgr, orch, bridge)
 		handlers.BrowserAdmin = browserprov.AdminAdapter{Provider: provider}
+
+		// Virtual WebAuthn authenticator: installed into every tab before the
+		// session is reported running; credentials persist in the DB.
+		authnMgr := browserauthn.New(bridge.DialCDPIfRunning, bridge.IsCDPReady)
+		bridge.SetOnSessionReady(authnMgr.Start)
+		go authnMgr.Run(ctx)
+		handlers.BrowserAuthn = authnMgr
 
 		tunnelMgr.SetCDPDialProvider(func(dctx context.Context, instanceID uint) (sshproxy.DialFunc, bool) {
 			var inst database.Instance
@@ -299,7 +322,7 @@ func main() {
 		_ = os.MkdirAll(artifactsDir, 0o755)
 		modSettings := &modwiring.Settings{DB: database.DB, DefaultDir: artifactsDir}
 		handlers.ModeratorSvc = moderator.New(moderator.Options{
-			Dialer:    &modwiring.GatewayDialer{DB: database.DB, Tunnels: tunnelMgr},
+			Agents:    &modwiring.Agents{},
 			Workspace: &modwiring.WorkspaceFS{DB: database.DB, SSH: sshMgr},
 			LLM:       &modwiring.LLMClient{DB: database.DB},
 			Store:     &modwiring.Store{DB: database.DB},
@@ -368,6 +391,10 @@ func main() {
 			// Teams: list available to the caller (admin: all, others: own).
 			r.Get("/teams", handlers.ListTeams)
 
+			// Agent types (static registry + resolved default images)
+			r.Get("/agent-types", handlers.ListAgentTypes)
+			r.Get("/env-vars/reserved", handlers.ListReservedEnvVars)
+
 			// Instances (ListInstances filters by role internally)
 			r.Get("/instances", handlers.ListInstances)
 			r.Put("/instances/reorder", handlers.ReorderInstances)
@@ -398,6 +425,13 @@ func main() {
 			r.Delete("/instances/{id}/secrets", handlers.DeleteInstanceSecret)
 			r.Get("/instances/{id}/secrets/reveal", handlers.RevealInstanceSecret)
 			r.Get("/ssh-fingerprint", handlers.GetSSHFingerprint)
+
+			// Composio connections
+			r.Get("/connections/toolkits", handlers.ListComposioToolkits)
+			r.Get("/instances/{id}/connections", handlers.ListConnections)
+			r.Post("/instances/{id}/connections", handlers.InitiateConnection)
+			r.Post("/instances/{id}/connections/confirm", handlers.ConfirmConnection)
+			r.Delete("/instances/{id}/connections/{connID}", handlers.DeleteConnection)
 
 			// Files
 			r.Get("/instances/{id}/files/browse", handlers.BrowseFiles)
@@ -469,6 +503,10 @@ func main() {
 			r.Get("/instances/{id}/context-engine", handlers.GetInstanceContextEngine)
 			r.Patch("/instances/{id}/context-engine", handlers.SetInstanceContextEngine)
 
+			// Virtual WebAuthn authenticator passkeys (see docs/virtual-authenticator.md).
+			r.Get("/instances/{id}/passkeys", handlers.ListInstancePasskeys)
+			r.Delete("/instances/{id}/passkeys/{passkeyId}", handlers.DeleteInstancePasskey)
+
 			// Kanban
 			r.Get("/kanban/boards", handlers.ListKanbanBoards)
 			r.Post("/kanban/boards", handlers.CreateKanbanBoard)
@@ -536,6 +574,7 @@ func main() {
 				r.Get("/settings", handlers.GetSettings)
 				r.Put("/settings", handlers.UpdateSettings)
 				r.Post("/settings/rotate-ssh-key", handlers.RotateSSHKey)
+				r.Post("/settings/composio/test", handlers.TestComposioKey)
 				r.Get("/audit-logs", handlers.GetAuditLogs)
 
 				// Control plane self-update: pull the latest image and restart
@@ -569,7 +608,7 @@ func main() {
 				r.Post("/openbao/shared-sets", handlers.CreateSharedSecretSet)
 				r.Delete("/openbao/shared-sets/{id}", handlers.DeleteSharedSecretSet)
 
-				// LLM gateway providers and usage
+				// LLM proxy providers and usage
 				r.Post("/llm/providers/test", handlers.TestProviderKey)
 				r.Post("/llm/providers/sync", handlers.SyncAllProviderModels)
 				r.Get("/llm/providers", handlers.ListProviders)
@@ -676,8 +715,9 @@ func main() {
 	r.NotFound(spa.ServeHTTP)
 
 	// Graceful shutdown
+	addr := fmt.Sprintf(":%d", config.Cfg.Port)
 	srv := &http.Server{
-		Addr:    ":8000",
+		Addr:    addr,
 		Handler: r,
 	}
 
@@ -685,7 +725,7 @@ func main() {
 	defer stop()
 
 	go func() {
-		log.Printf("Server starting on :8000")
+		log.Printf("Server starting on %s", addr)
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("Server error: %v", err)
 		}

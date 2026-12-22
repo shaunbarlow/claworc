@@ -6,8 +6,9 @@ import (
 	"log"
 	"time"
 
+	"github.com/gluk-w/claworc/control-plane/internal/agentshim"
+	"github.com/gluk-w/claworc/control-plane/internal/agentshim/openclawnative"
 	"github.com/gluk-w/claworc/control-plane/internal/database"
-	"github.com/gluk-w/claworc/control-plane/internal/sshproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/utils"
 )
 
@@ -15,6 +16,9 @@ import (
 // only renders static OpenClaw config; it does not install a plugin, launch a
 // sidecar, probe a provider, or add work to the agent startup path.
 func audioTranscriptionEnabled() bool {
+	if database.DB == nil {
+		return false
+	}
 	v, err := database.GetSetting("default_audio_transcription")
 	return err == nil && v == "true"
 }
@@ -38,7 +42,7 @@ func managedAudioTranscriptionConfig() map[string]interface{} {
 // applyAudioTranscriptionConfig changes a hot-reloadable OpenClaw config path.
 // It intentionally never restarts the container or gateway: OpenClaw applies
 // tools.media changes live. Disabling removes only Claworc's managed subtree.
-func applyAudioTranscriptionConfig(ctx context.Context, agent sshproxy.Instance, name string, enabled bool, providerKeys []string) {
+func applyAudioTranscriptionConfig(ctx context.Context, agent openclawnative.Instance, name string, enabled bool, providerKeys []string) {
 	name = utils.SanitizeForLog(name)
 	if !enabled {
 		if _, stderr, code, err := agent.ExecOpenclaw(ctx, "config", "unset", "tools.media"); err != nil || code != 0 {
@@ -74,7 +78,7 @@ func pushAudioTranscriptionConfigForRunningInstances() {
 	var running []database.Instance
 	database.DB.Where("status = ?", "running").Find(&running)
 	for i := range running {
-		if database.IsLegacyEmbedded(running[i].ContainerImage) {
+		if database.IsLegacyEmbedded(running[i].ContainerImage) || running[i].EffectiveAgentType() != agentshim.TypeOpenClaw {
 			continue
 		}
 		id, name := running[i].ID, running[i].Name
@@ -89,7 +93,7 @@ func pushAudioTranscriptionConfigForRunningInstances() {
 				log.Printf("audio-transcription: no SSH connection for instance %d: %v", id, err)
 				return
 			}
-			applyAudioTranscriptionConfig(ctx, sshproxy.NewSSHInstance(client), name, enabled, providerKeys)
+			applyAudioTranscriptionConfig(ctx, openclawnative.NewSSHInstance(client), name, enabled, providerKeys)
 		}()
 	}
 }
