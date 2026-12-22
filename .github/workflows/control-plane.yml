@@ -5,8 +5,35 @@ on:
     paths:
       - 'control-plane/**'
       - '.github/workflows/control-plane.yml'
+  pull_request:
+    paths:
+      - 'control-plane/**'
+      - '.github/workflows/control-plane.yml'
 
 jobs:
+  verify-image:
+    name: Verify image (${{ matrix.arch }})
+    if: github.event_name == 'pull_request'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: amd64
+            runner: ubuntu-latest
+          - arch: arm64
+            runner: ubuntu-24.04-arm
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v5
+      - uses: docker/setup-buildx-action@v4
+      - name: Build control-plane image (no push)
+        uses: docker/build-push-action@v7
+        with:
+          context: control-plane/
+          platforms: linux/${{ matrix.arch }}
+          push: false
+          cache-from: type=gha,scope=control-plane-${{ matrix.arch }}
+
   migration-check:
     name: Migration Drift Check
     runs-on: ubuntu-latest
