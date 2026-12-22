@@ -73,34 +73,39 @@ describe.skipIf(!container)("agent image", { timeout: 300_000 }, () => {
     expect(result.stdout.trim()).toBe("claworc:claworc");
   });
 
-  it("s6 directly supervises the OpenClaw gateway", () => {
+  it("s6 supervises the gateway through the stdin and signal-forwarding wrapper", () => {
     const script = exec(container!, [
       "cat",
-      "/etc/s6-overlay/s6-rc.d/svc-openclaw/run",
+      "/etc/s6-overlay/s6-rc.d/svc-agent/run",
     ]);
     expect(script.exitCode).toBe(0);
+    expect(script.stdout).toContain("exec bash -c '");
     expect(script.stdout).toContain(
-      "exec s6-setuidgid claworc /usr/bin/openclaw gateway run",
+      "tail -f /dev/null | s6-setuidgid claworc /usr/bin/openclaw gateway run",
     );
-    expect(script.stdout).not.toContain("tail -f /dev/null");
+    expect(script.stdout).toContain('wait "$gateway"');
+    expect(script.stdout).toContain('kill -TERM');
+    expect(script.stdout).toContain('exit "$status"');
   });
 
-  it("boot applies initial provider and model state atomically", () => {
+  it("boot supports atomic initial LLM configuration and legacy fallbacks", () => {
     const script = exec(container!, [
       "cat",
-      "/etc/s6-overlay/s6-rc.d/svc-openclaw/run",
+      "/etc/s6-overlay/s6-rc.d/svc-agent/run",
     ]);
     expect(script.exitCode).toBe(0);
-    expect(script.stdout).toContain("OPENCLAW_INITIAL_CONFIG_BATCH");
+    expect(script.stdout).toContain('if [ -n "$CLAWORC_INITIAL_LLM_CONFIG" ]; then');
+    expect(script.stdout).toContain('/opt/claworc/shim/configure-llm');
+    expect(script.stdout).toContain('elif [ -n "$OPENCLAW_INITIAL_CONFIG_BATCH" ]; then');
     expect(script.stdout).toContain('config set --batch-json "$OPENCLAW_INITIAL_CONFIG_BATCH" --replace');
-    expect(script.stdout).not.toContain("OPENCLAW_INITIAL_MODELS");
-    expect(script.stdout).not.toContain("OPENCLAW_INITIAL_PROVIDERS");
+    expect(script.stdout).toContain('config set models.providers "$OPENCLAW_INITIAL_PROVIDERS" --json');
+    expect(script.stdout).toContain('config set agents.defaults.model "$OPENCLAW_INITIAL_MODELS" --json');
   });
 
   it("boot reconciles optional plugins and the pinned context engine", () => {
     const script = exec(container!, [
       "cat",
-      "/etc/s6-overlay/s6-rc.d/svc-openclaw/run",
+      "/etc/s6-overlay/s6-rc.d/svc-agent/run",
     ]);
     expect(script.exitCode).toBe(0);
     const managedPlugins = [
@@ -121,7 +126,7 @@ describe.skipIf(!container)("agent image", { timeout: 300_000 }, () => {
   it("boot migrates persisted state once per OpenClaw version change", () => {
     const script = exec(container!, [
       "cat",
-      "/etc/s6-overlay/s6-rc.d/svc-openclaw/run",
+      "/etc/s6-overlay/s6-rc.d/svc-agent/run",
     ]);
     expect(script.exitCode).toBe(0);
     expect(script.stdout).toContain("doctor_stamp=/home/claworc/.openclaw/.claworc-doctor-version");

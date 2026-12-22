@@ -47,12 +47,6 @@ exports[`agent image > openclaw.json structure matches snapshot 1`] = `
   },
   "meta": {
     "lastTouchedVersion": "string",
-    "migrations": {
-      "modelPolicyAllowlist": "boolean",
-      "skillLibraryToolSplit": "boolean",
-      "skillWorkshopPlugin": "boolean",
-      "webhookListeners": "boolean",
-    },
   },
   "tools": {
     "profile": "string",
