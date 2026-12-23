@@ -8,6 +8,7 @@ import (
 
 	"github.com/gluk-w/claworc/control-plane/internal/database"
 	"github.com/gluk-w/claworc/control-plane/internal/orchestrator"
+	"github.com/gluk-w/claworc/control-plane/internal/utils"
 )
 
 // Env vars reach a container exactly once, when its spec is built (create,
@@ -99,7 +100,7 @@ func EnsureEnvPropagated(ctx context.Context, inst database.Instance, userID uin
 	}
 	drift, err := instanceEnvDrift(ctx, orch, inst, touched)
 	if err != nil {
-		log.Printf("env-propagation: cannot read container env for instance %d, skipping restart: %v", inst.ID, err)
+		log.Printf("env-propagation: cannot read container env for instance %d, skipping restart: %s", inst.ID, utils.SanitizeForLog(err.Error()))
 		return false
 	}
 	if !drift {

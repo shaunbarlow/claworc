@@ -1,0 +1,12 @@
+{
+    "enabled": true,
+    "defaultProfile": "remote",
+    "headless": false,
+    "noSandbox": false,
+    "attachOnly": true,
+    "profiles": {
+      "remote": {
+        "cdpUrl": "http://127.0.0.1:9222"
+      }
+    }
+}

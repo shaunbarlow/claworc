@@ -2,7 +2,6 @@ package handlers
 
 import (
 	"context"
-	"fmt"
 	"testing"
 
 	"github.com/gluk-w/claworc/control-plane/internal/database"
@@ -20,10 +19,7 @@ func envFor(t *testing.T, plain map[string]string) (database.Instance, map[strin
 	if err := database.DB.Create(&inst).Error; err != nil {
 		t.Fatalf("create instance: %v", err)
 	}
-	live := map[string]string{"CLAWORC_INSTANCE_ID": fmt.Sprintf("%d", inst.ID)}
-	for k, v := range plain {
-		live[k] = v
-	}
+	live := buildCreateParams(inst).EnvVars
 	return inst, live
 }
 
@@ -48,9 +44,8 @@ func driftAgainst(t *testing.T, inst database.Instance, containerEnv map[string]
 // so the second save heals it.
 func TestInstanceEnvDrift_RecoversValueThatNeverReachedContainer(t *testing.T) {
 	setupTestDB(t)
-	inst, _ := envFor(t, map[string]string{"DISCORD_BOT_TOKEN": "tok-123"})
-
-	container := map[string]string{"CLAWORC_INSTANCE_ID": fmt.Sprintf("%d", inst.ID)}
+	inst, container := envFor(t, map[string]string{"DISCORD_BOT_TOKEN": "tok-123"})
+	delete(container, "DISCORD_BOT_TOKEN")
 	if !driftAgainst(t, inst, container, "DISCORD_BOT_TOKEN") {
 		t.Error("a token present in the database but absent from the container must count as drift")
 	}
@@ -93,6 +88,18 @@ func TestInstanceEnvDrift_RemovalStillLiveInContainer(t *testing.T) {
 	}
 	if driftAgainst(t, inst, live) {
 		t.Error("without being told the key was touched, a leftover var is indistinguishable from image env")
+	}
+}
+
+func TestInstanceEnvDrift_MissingManagedBootstrapVar(t *testing.T) {
+	setupTestDB(t)
+	inst, live := envFor(t, map[string]string{})
+	if _, ok := live["CLAWORC_INITIAL_LLM_CONFIG"]; !ok {
+		t.Fatal("expected managed bootstrap configuration in container spec")
+	}
+	delete(live, "CLAWORC_INITIAL_LLM_CONFIG")
+	if !driftAgainst(t, inst, live) {
+		t.Error("a missing managed bootstrap variable must count as drift")
 	}
 }
 

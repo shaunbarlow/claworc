@@ -4,6 +4,8 @@ include .env.development
 export
 
 AGENT_IMAGE := claworc/openclaw
+HERMES_IMAGE := claworc/hermes
+NANOCLAW_IMAGE := claworc/nanoclaw
 STABLE_IMAGE := glukw/claworc-stable
 STABLE_MIRROR_IMAGE := claworc/openclaw-stable
 STABLE_VERSION_URL := https://isitstable.com/api/v1/openclaw/latest-stable
@@ -25,14 +27,15 @@ KUBECONFIG := ../kubeconfig
 HELM_RELEASE := claworc
 HELM_NAMESPACE := claworc
 
-.PHONY: agent agent-ci agent-base agent-base-china agent-build agent-test agent-push agent-exec agent-stable agent-stable-ci dashboard docker-prune release \
-	agent-build-instance agent-build-chromium agent-build-chrome agent-build-brave \
-	agent-push-instance agent-push-chromium agent-push-chrome agent-push-brave \
+.PHONY: agent agent-ci agent-base agent-base-china agent-build agent-test agent-instance-test agent-shim-test agent-push agent-exec agent-stable agent-stable-ci dashboard docker-prune release \
+	agent-build-instance agent-build-hermes agent-build-nanoclaw agent-build-chromium agent-build-chrome agent-build-brave \
+	agent-push-instance agent-push-hermes agent-push-nanoclaw agent-push-chromium agent-push-chrome agent-push-brave \
 	agent-test-instance agent-test-browser agent-ci-instance agent-ci-browser \
 	agent-warm-arm64-instance \
 	helm-install helm-upgrade helm-uninstall helm-template install-dev dev dev-docs \
 	pull-agent local-build local-up local-down local-logs local-clean control-plane \
-	ssh-integration-test ssh-file-integration-test test-integration-backend extract-models scrape-models test \
+	ssh-integration-test ssh-file-integration-test test-integration-backend extract-models test \
+	models openai-models codex-models codex-login \
 	worker-deploy worker-test worker-build-models site-dev site-build site-deploy \
 	e2e e2e-debug e2e-install \
 	migration migration-check
@@ -58,7 +61,13 @@ agent-base-china:
 # image instead of one opaque "agent-build" blob.
 agent-build-instance:
 	@echo "Building $(AGENT_IMAGE):$(TAG) (instance)..."
-	docker buildx build --platform linux/$(NATIVE_ARCH) $(CACHE_ARGS) -t $(AGENT_IMAGE):$(TAG) -f agent/instance/Dockerfile --load agent/instance/
+	docker buildx build --platform linux/$(NATIVE_ARCH) $(CACHE_ARGS) -t $(AGENT_IMAGE):$(TAG) -f agent/openclaw/Dockerfile --load agent/openclaw/
+
+agent-build-hermes:
+	docker buildx build --platform linux/$(NATIVE_ARCH) $(CACHE_ARGS) -t $(HERMES_IMAGE):$(TAG) -f agent/hermes/Dockerfile --load agent/hermes/
+
+agent-build-nanoclaw:
+	docker buildx build --platform linux/$(NATIVE_ARCH) $(CACHE_ARGS) -t $(NANOCLAW_IMAGE):$(TAG) -f agent/nanoclaw/Dockerfile --load agent/nanoclaw/
 
 agent-build-chromium:
 	@echo "Building $(BROWSER_CHROMIUM_IMAGE):$(TAG) (chromium browser)..."
@@ -70,13 +79,39 @@ agent-build-chrome:
 
 agent-build-brave:
 	@echo "Building $(BROWSER_BRAVE_IMAGE):$(TAG) (brave browser)..."
-	docker buildx build --platform linux/$(NATIVE_ARCH) $(CACHE_ARGS) --build-arg BASE_IMAGE=$(BROWSER_BASE_IMAGE):$(TAG) -t $(BROWSER_BRAVE_IMAGE):$(TAG) -f agent/browser/Dockerfile.brave --load agent/browser/
+	docker buildx build --platform linux/amd64 $(CACHE_ARGS) --build-arg BASE_IMAGE=$(BROWSER_BASE_IMAGE):$(TAG) -t $(BROWSER_BRAVE_IMAGE):$(TAG) -f agent/browser/Dockerfile.brave --load agent/browser/
 
-agent-build: agent-build-instance agent-build-chromium agent-build-chrome agent-build-brave
+# PR check: build only the instance image (it is FROM debian directly and does
+# not depend on the pushed browser-base image) and run the OpenClaw suite
+# against it. No registry push, so it is safe to run on pull requests. Catches
+# upstream OpenClaw breakage — Node engine bumps, config-schema tightening,
+# retired model ids — before it reaches the nightly publish job.
+agent-instance-test:
+	@echo "Building $(AGENT_IMAGE):$(TAG) for PR verification (no push)..."
+	docker buildx build --platform linux/$(NATIVE_ARCH) $(CACHE_ARGS) -t $(AGENT_IMAGE):$(TAG) -f agent/openclaw/Dockerfile --load agent/openclaw/
+	cd agent/tests && AGENT_INSTANCE_TEST_IMAGE=$(AGENT_IMAGE):$(TAG) npm run test -- openclaw.test.ts
+
+# PR check for the shim-contract images (docs/shim.md). Both are FROM debian
+# directly (no pushed base image), so they can be built and tested on pull
+# requests without registry access. Runs the per-image suites plus the
+# env-var propagation suite (the shim verbs are exec'd over SSH, so that
+# path matters for them). Kept separate from agent-instance-test so the
+# OpenClaw gate's signal and duration are unchanged.
+agent-shim-test:
+	@echo "Building $(HERMES_IMAGE):$(TAG) and $(NANOCLAW_IMAGE):$(TAG) for PR verification (no push)..."
+	docker buildx build --platform linux/$(NATIVE_ARCH) $(CACHE_ARGS) -t $(HERMES_IMAGE):$(TAG) -f agent/hermes/Dockerfile --load agent/hermes/
+	docker buildx build --platform linux/$(NATIVE_ARCH) $(CACHE_ARGS) -t $(NANOCLAW_IMAGE):$(TAG) -f agent/nanoclaw/Dockerfile --load agent/nanoclaw/
+	cd agent/tests && AGENT_HERMES_TEST_IMAGE=$(HERMES_IMAGE):$(TAG) \
+		AGENT_NANOCLAW_TEST_IMAGE=$(NANOCLAW_IMAGE):$(TAG) \
+		npm run test -- hermes.test.ts nanoclaw.test.ts env-vars.test.ts
+
+agent-build: agent-build-instance agent-build-hermes agent-build-nanoclaw agent-build-chromium agent-build-chrome agent-build-brave
 	@echo "Building images locally (agent + browser variants)..."
 
 agent-test:
 	cd agent/tests && AGENT_INSTANCE_TEST_IMAGE=$(AGENT_IMAGE):$(TAG) \
+		AGENT_HERMES_TEST_IMAGE=$(HERMES_IMAGE):$(TAG) \
+		AGENT_NANOCLAW_TEST_IMAGE=$(NANOCLAW_IMAGE):$(TAG) \
 		AGENT_TEST_IMAGE=$(BROWSER_CHROMIUM_IMAGE):$(TAG) \
 		AGENT_CHROME_TEST_IMAGE=$(BROWSER_CHROME_IMAGE):$(TAG) \
 		AGENT_BRAVE_TEST_IMAGE=$(BROWSER_BRAVE_IMAGE):$(TAG) \
@@ -108,7 +143,13 @@ agent-test-browser:
 # blob where a single failure is hard to attribute.
 agent-push-instance:
 	@echo "Pushing $(AGENT_IMAGE):$(TAG) (instance)..."
-	docker buildx build --platform $(PLATFORMS) $(CACHE_ARGS) -t $(AGENT_IMAGE):$(TAG) -f agent/instance/Dockerfile --push agent/instance/
+	docker buildx build --platform $(PLATFORMS) $(CACHE_ARGS) -t $(AGENT_IMAGE):$(TAG) -f agent/openclaw/Dockerfile --push agent/openclaw/
+
+agent-push-hermes:
+	docker buildx build --platform $(PLATFORMS) $(CACHE_ARGS) -t $(HERMES_IMAGE):$(TAG) -f agent/hermes/Dockerfile --push agent/hermes/
+
+agent-push-nanoclaw:
+	docker buildx build --platform $(PLATFORMS) $(CACHE_ARGS) -t $(NANOCLAW_IMAGE):$(TAG) -f agent/nanoclaw/Dockerfile --push agent/nanoclaw/
 
 agent-push-chromium:
 	@echo "Pushing $(BROWSER_CHROMIUM_IMAGE):$(TAG) (chromium browser)..."
@@ -128,7 +169,7 @@ agent-push-brave:
 	@echo "Pushing $(BROWSER_BRAVE_IMAGE):$(TAG) (brave browser, amd64-only)..."
 	docker buildx build --platform linux/amd64 $(CACHE_ARGS) --build-arg BASE_IMAGE=$(BROWSER_BASE_IMAGE):$(TAG) -t $(BROWSER_BRAVE_IMAGE):$(TAG) -f agent/browser/Dockerfile.brave --push agent/browser/
 
-agent-push: agent-push-instance agent-push-chromium agent-push-chrome agent-push-brave
+agent-push: agent-push-instance agent-push-hermes agent-push-nanoclaw agent-push-chromium agent-push-chrome agent-push-brave
 	@echo "Pushed all agent + browser images."
 
 # Split CI entry points backing the two separate GitHub Actions pipelines
@@ -149,7 +190,7 @@ agent-ci-instance: agent-build-instance agent-test-instance agent-push-instance
 # arches.
 agent-warm-arm64-instance:
 	@echo "Warming arm64 build cache for $(AGENT_IMAGE)..."
-	docker buildx build --platform linux/arm64 $(CACHE_ARGS) -f agent/instance/Dockerfile --output type=cacheonly agent/instance/
+	docker buildx build --platform linux/arm64 $(CACHE_ARGS) -f agent/openclaw/Dockerfile --output type=cacheonly agent/openclaw/
 
 agent-ci-browser: agent-base agent-build-chromium agent-build-chrome agent-build-brave agent-test-browser agent-push-chromium agent-push-chrome agent-push-brave
 	@echo "Browser images built, tested, and pushed."
@@ -168,7 +209,7 @@ agent-stable:
 		-t $(STABLE_IMAGE):$(OPENCLAW_VERSION) \
 		-t $(STABLE_MIRROR_IMAGE):$(TAG) \
 		-t $(STABLE_MIRROR_IMAGE):$(OPENCLAW_VERSION) \
-		-f agent/instance/Dockerfile --push agent/instance/
+		-f agent/openclaw/Dockerfile --push agent/openclaw/
 
 # CI variant: build single-arch first and run the OpenClaw test suite against
 # the pinned image, only push multi-arch if tests pass.
@@ -179,7 +220,7 @@ agent-stable-ci:
 	@echo "Building+loading $(STABLE_IMAGE):test (openclaw@$(OPENCLAW_VERSION))..."
 	docker buildx build --platform linux/$(NATIVE_ARCH) $(CACHE_ARGS) \
 		--build-arg OPENCLAW_VERSION=$(OPENCLAW_VERSION) \
-		-t $(STABLE_IMAGE):test -f agent/instance/Dockerfile --load agent/instance/
+		-t $(STABLE_IMAGE):test -f agent/openclaw/Dockerfile --load agent/openclaw/
 	cd agent/tests && AGENT_INSTANCE_TEST_IMAGE=$(STABLE_IMAGE):test npm run test -- openclaw.test.ts
 	@echo "Pushing multi-arch $(STABLE_IMAGE) + $(STABLE_MIRROR_IMAGE) :$(TAG) and :$(OPENCLAW_VERSION)..."
 	docker buildx build --platform $(PLATFORMS) $(CACHE_ARGS) \
@@ -188,7 +229,7 @@ agent-stable-ci:
 		-t $(STABLE_IMAGE):$(OPENCLAW_VERSION) \
 		-t $(STABLE_MIRROR_IMAGE):$(TAG) \
 		-t $(STABLE_MIRROR_IMAGE):$(OPENCLAW_VERSION) \
-		-f agent/instance/Dockerfile --push agent/instance/
+		-f agent/openclaw/Dockerfile --push agent/openclaw/
 
 AGENT_CONTAINER := claworc-agent-exec
 AGENT_SSH_PORT := 2222
@@ -256,21 +297,21 @@ dev:
 	@echo "=== Development Config ==="
 	@echo "  DATA_PATH: $(CLAWORC_DATA_PATH)"
 	@echo ""
-	@echo "Control plane: http://localhost:8000"
+	@echo "Control plane: http://localhost:8173"
 	@echo "Frontend:      http://localhost:5173"
 	@echo ""
-	CLAWORC_AUTH_DISABLED=true CLAWORC_LLM_RESPONSE_LOG=$(CURDIR)/llm-responses.log CLAWORC_ALLOWED_HOST_MOUNTS=/tmp,~/ goreman -set-ports=false start
+	CLAWORC_PORT=8173 CLAWORC_AUTH_DISABLED=true CLAWORC_LLM_RESPONSE_LOG=$(CURDIR)/llm-responses.log CLAWORC_ALLOWED_HOST_MOUNTS=/tmp,~/ goreman -set-ports=false start
 
 ssh-integration-test:
-	docker build -f agent/instance/Dockerfile -t claworc-agent:local agent/instance/
+	docker build -f agent/openclaw/Dockerfile -t claworc-agent:local agent/openclaw/
 	cd control-plane && go test -tags docker_integration -v -timeout 300s ./internal/sshproxy/ -run TestIntegration
 
 ssh-file-integration-test:
-	docker build -f agent/instance/Dockerfile -t claworc-agent:local agent/instance/
+	docker build -f agent/openclaw/Dockerfile -t claworc-agent:local agent/openclaw/
 	cd agent/tests && npm run test:ssh -- --testPathPattern file.test
 
 test-integration-backend:
-	cd control-plane && CLAWORC_LLM_GATEWAY_PORT=40001 go test -tags docker_integration -v -timeout 600s -count=1 \
+	cd control-plane && CLAWORC_INTERNAL_PROXY_PORT=40001 go test -tags docker_integration -v -timeout 600s -count=1 \
 		./internal/handlers/ -run TestIntegration
 
 e2e-install:
@@ -304,11 +345,32 @@ migration-check:
 extract-models:
 	python3 scripts/extract_models.py
 
-scrape-models:
-	python3 scripts/scrape_provider_docs.py
+# Refresh the whole model catalog. Walks every source in turn, prompting for
+# each credential — press Enter to skip a source. Credentials already in the
+# environment are used without prompting, so this also runs unattended.
+models:
+	@./scripts/refresh_models.sh
 
-dev-docs:
-	cd website_docs && npx mint dev
+# Refresh the `openai` rows of models.csv from GET /v1/models. Reads
+# $$OPENAI_API_KEY unless a key is passed: make openai-models ARGS='sk-...'
+openai-models:
+	uv run scripts/openai_to_csv.py openai $(ARGS)
+
+# Refresh the `openai-codex` rows by probing which model slugs a ChatGPT
+# account actually accepts. Signs in through the Codex CLI if needed, then
+# reads the token out of auth.json — it is never passed on the command line,
+# so it cannot leak into shell history or the process table.
+#   make codex-models
+#   make codex-models ARGS='--dry-run'
+codex-models: codex-login
+	uv run scripts/openai_to_csv.py openai-codex $(ARGS)
+
+codex-login:
+	@command -v codex >/dev/null 2>&1 || { \
+		echo "error: 'codex' CLI not found in PATH; install it with 'npm i -g @openai/codex'"; \
+		exit 1; \
+	}
+	@codex login status >/dev/null 2>&1 || codex login
 
 worker-build-models:
 	cd website/worker && node build-models.mjs
@@ -317,7 +379,11 @@ worker-deploy: worker-build-models
 	cd website/worker && npx wrangler deploy
 
 worker-test:
-	cd website/worker && npm install && npx vitest run
+	# npm ci, not npm install: install re-resolves and can silently pick up a
+	# floating peer that the lockfile never sanctioned. That is how this target
+	# broke — wrangler's peerOptional @cloudflare/workers-types drifted ahead of
+	# the pinned major and every run started failing with ERESOLVE.
+	cd website/worker && npm ci && npx vitest run
 
 # Astro marketing site (claworc.com). Deployed as a Cloudflare Worker via
 # website/wrangler.toml — independent of website/worker/ (the providers API).

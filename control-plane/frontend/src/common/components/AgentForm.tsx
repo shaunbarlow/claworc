@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ChevronDown, ChevronRight } from "lucide-react";
 import { useQueries } from "@tanstack/react-query";
 import { useSettings } from "@common/hooks/useSettings";
+import { useAgentTypes } from "@common/hooks/useAgentTypes";
 import { useProviders } from "@common/hooks/useProviders";
 import { useAuth } from "@common/contexts/AuthContext";
 import { useHealth } from "@common/hooks/useHealth";
@@ -24,10 +25,42 @@ import DiscordChannelsEditor, {
   DiscordAllowBotsSelect,
   DiscordDMPolicySelect,
 } from "@common/components/DiscordChannelsEditor";
-import type { InstanceCreatePayload, PortSpec, SecretGrant, Toleration } from "@common/types/instance";
+import type { InstanceCreatePayload, PortSpec, ProxyMode, SecretGrant, Toleration, VirtualAuthenticator } from "@common/types/instance";
 import type { SlackChannel } from "@common/types/slack";
 import type { DiscordChannelRule } from "@common/types/discord";
+import AgentTypeIcon from "@common/components/AgentTypeIcon";
+import { VIRTUAL_AUTHENTICATOR_HINT, VIRTUAL_AUTHENTICATOR_OPTIONS } from "@common/components/VirtualAuthenticatorSection";
 import type { UserTeamMembership } from "@common/types/auth";
+
+const AGENT_TYPE_STORAGE_KEY = "claworc.create.agentType";
+const CUSTOM_IMAGE_STORAGE_KEY = "claworc.create.customImage";
+
+// Mirrors the registry order served by /api/v1/agent-types; used to render
+// the picker before the request resolves and to validate the stored value.
+const FALLBACK_AGENT_TYPES: { type: string; display_name: string }[] = [
+  { type: "openclaw", display_name: "OpenClaw" },
+  { type: "hermes", display_name: "Hermes" },
+  { type: "nanoclaw", display_name: "NanoClaw" },
+  { type: "custom", display_name: "Custom" },
+];
+
+function readStoredAgentType(): string {
+  try {
+    const v = localStorage.getItem(AGENT_TYPE_STORAGE_KEY);
+    if (v && FALLBACK_AGENT_TYPES.some((t) => t.type === v)) return v;
+  } catch {
+    // localStorage unavailable
+  }
+  return "openclaw";
+}
+
+function readStoredCustomImage(): string {
+  try {
+    return localStorage.getItem(CUSTOM_IMAGE_STORAGE_KEY) ?? "";
+  } catch {
+    return "";
+  }
+}
 
 interface AgentFormProps {
   onSubmit: (payload: InstanceCreatePayload) => void;
@@ -55,13 +88,18 @@ export default function AgentForm({
   const [storageHome, setStorageHome] = useState("");
   const [resourcesSeeded, setResourcesSeeded] = useState(false);
 
-  const [containerImage, setContainerImage] = useState("");
+  const [agentType, setAgentType] = useState(readStoredAgentType);
+  const [containerImage, setContainerImage] = useState(() =>
+    readStoredAgentType() === "custom" ? readStoredCustomImage() : ""
+  );
   const [timezone, setTimezone] = useState("");
 
-  const [browserEnabled, setBrowserEnabled] = useState(true);
   const [browserImage, setBrowserImage] = useState("");
   const [vncResolution, setVncResolution] = useState("");
   const [userAgent, setUserAgent] = useState("");
+  const [virtualAuthenticator, setVirtualAuthenticator] = useState<VirtualAuthenticator>("");
+  const [proxyMode, setProxyMode] = useState<ProxyMode>("inherit");
+  const [proxyUrl, setProxyUrl] = useState("");
 
   // Pod placement overrides (admin + Kubernetes only). Left undefined until
   // touched so the create payload omits them entirely and the backend falls
@@ -75,6 +113,41 @@ export default function AgentForm({
   const [showAdvanced, setShowAdvanced] = useState(false);
 
   const { data: settings } = useSettings();
+  const { data: agentTypes = [] } = useAgentTypes();
+  const pickerTypes = agentTypes.length > 0 ? agentTypes : FALLBACK_AGENT_TYPES;
+
+  // Remember the picker choice across visits. The custom image is persisted
+  // only while Custom is selected — switching to a known type clears the
+  // containerImage state, and the guard keeps that from wiping the saved name.
+  useEffect(() => {
+    try {
+      localStorage.setItem(AGENT_TYPE_STORAGE_KEY, agentType);
+    } catch {
+      // localStorage unavailable
+    }
+  }, [agentType]);
+  useEffect(() => {
+    if (agentType !== "custom") return;
+    try {
+      localStorage.setItem(CUSTOM_IMAGE_STORAGE_KEY, containerImage);
+    } catch {
+      // localStorage unavailable
+    }
+  }, [agentType, containerImage]);
+
+  const selectAgentType = (type: string) => {
+    if (type === agentType) return;
+    setAgentType(type);
+    // Known types always run their configured default image; only Custom
+    // takes an explicit image (seeded from the last used one, then the
+    // admin-configured custom default).
+    if (type === "custom") {
+      const customDefault = agentTypes.find((t) => t.type === "custom")?.default_image ?? "";
+      setContainerImage(readStoredCustomImage() || customDefault);
+    } else {
+      setContainerImage("");
+    }
+  };
   const { data: allProviders = [] } = useProviders();
   const openbaoAvailable = settings?.openbao_enabled === true || settings?.openbao_enabled === "true";
   const connectorAvailable = settings?.connector_enabled === true || settings?.connector_enabled === "true";
@@ -133,7 +206,7 @@ export default function AgentForm({
     if (catalogDetailResults[i]?.data) catalogDetailMap[key] = catalogDetailResults[i].data!;
   });
 
-  // Gateway providers + model selection
+  // LLM proxy providers + model selection
   const [enabledProviders, setEnabledProviders] = useState<number[]>([]);
   const [providerModels, setProviderModels] = useState<Record<number, string[]>>({});
   const [defaultModel, setDefaultModel] = useState<string>("");
@@ -171,8 +244,12 @@ export default function AgentForm({
 
   const [showNoModelsWarning, setShowNoModelsWarning] = useState(false);
 
+  // Custom agents run whatever image the user names, so it can't be empty —
+  // the backend has no default to fall back to for the custom type.
+  const customImageMissing = agentType === "custom" && !containerImage.trim();
+
   const buildPayload = (): InstanceCreatePayload | null => {
-    if (!displayName.trim()) return null;
+    if (!displayName.trim() || customImageMissing) return null;
 
     // Build provider-prefixed extra models.
     // Skip providers with stored models (custom providers) — their models are
@@ -186,6 +263,7 @@ export default function AgentForm({
 
     const payload: InstanceCreatePayload = {
       display_name: displayName.trim(),
+      agent_type: agentType,
       team_id: teamId ?? undefined,
       cpu_request: cpuRequest,
       cpu_limit: cpuLimit,
@@ -195,17 +273,19 @@ export default function AgentForm({
       storage_home: storageHome,
       brave_api_key: braveKey || null,
       search_provider: searchProvider || undefined,
-      container_image: containerImage || null,
+      container_image: containerImage.trim() || null,
       vnc_resolution: vncResolution || null,
       timezone: timezone || null,
       user_agent: userAgent || null,
+      virtual_authenticator: virtualAuthenticator,
+      proxy_mode: proxyMode,
     };
+    if (proxyMode === "custom") {
+      payload.proxy_url = proxyUrl.trim();
+    }
 
     if (browserImage) {
       payload.browser_image = browserImage;
-    }
-    if (!browserEnabled) {
-      payload.browser_enabled = false;
     }
 
     if (enabledProviders.length > 0) {
@@ -278,7 +358,7 @@ export default function AgentForm({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!displayName.trim()) return;
+    if (!displayName.trim() || customImageMissing) return;
     if (!hasModelsSelected) {
       setShowNoModelsWarning(true);
       return;
@@ -337,6 +417,50 @@ export default function AgentForm({
               className="w-full px-3 py-1.5 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
           </div>
+          <div>
+            <label className="block text-xs text-gray-500 mb-1">
+              Agent Type
+            </label>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
+              {pickerTypes.map((t) => {
+                const selected = agentType === t.type;
+                return (
+                  <button
+                    key={t.type}
+                    type="button"
+                    aria-pressed={selected}
+                    data-testid={`agent-type-${t.type}`}
+                    onClick={() => selectAgentType(t.type)}
+                    className={`flex flex-col items-center gap-2 px-3 py-4 border rounded-lg bg-white transition-colors focus:outline-none focus:ring-2 focus:ring-blue-500 ${
+                      selected
+                        ? "border-blue-500 ring-1 ring-blue-500"
+                        : "border-gray-200 hover:border-gray-300"
+                    }`}
+                  >
+                    <AgentTypeIcon agentType={t.type} className="w-12 h-12" />
+                    <span className={`text-sm font-medium ${selected ? "text-blue-700" : "text-gray-700"}`}>
+                      {t.display_name}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+          {agentType === "custom" && (
+            <div>
+              <label className="block text-xs text-gray-500 mb-1">
+                Agent Image *
+              </label>
+              <input
+                type="text"
+                value={containerImage}
+                onChange={(e) => setContainerImage(e.target.value)}
+                placeholder="e.g., myregistry/my-agent:latest"
+                required
+                className="w-full px-3 py-1.5 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
+              />
+            </div>
+          )}
           <div>
             <label className="block text-xs text-gray-500 mb-1">
               Timezone Override
@@ -408,18 +532,6 @@ export default function AgentForm({
       <div className="bg-white rounded-lg border border-gray-200 p-6">
         <h3 className="text-sm font-medium text-gray-900 mb-4">Container</h3>
         <div className="space-y-4">
-          <div>
-            <label className="block text-xs text-gray-500 mb-1">
-              Agent Image Override
-            </label>
-            <input
-              type="text"
-              value={containerImage}
-              onChange={(e) => setContainerImage(e.target.value)}
-              placeholder={settings?.default_agent_image ?? "claworc/openclaw:latest"}
-              className="w-full px-3 py-1.5 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
-            />
-          </div>
           <div className="grid grid-cols-2 gap-4">
             {[
               { label: "CPU Request", value: cpuRequest, set: setCpuRequest },
@@ -656,21 +768,6 @@ export default function AgentForm({
           Overrides for the on-demand browser launched for this instance.
         </p>
         <div className="space-y-4">
-          <label className="flex items-start gap-2 cursor-pointer">
-            <input
-              type="checkbox"
-              checked={browserEnabled}
-              onChange={(e) => setBrowserEnabled(e.target.checked)}
-              className="mt-0.5 rounded border-gray-300 text-blue-600 focus:ring-blue-500"
-            />
-            <span>
-              <span className="block text-sm text-gray-900">Enable browser</span>
-              <span className="block text-xs text-gray-500">
-                Uncheck for agents that never need a browser — no browser pod
-                will be created, saving cluster resources. Can be changed later.
-              </span>
-            </span>
-          </label>
           <div>
             <label className="block text-xs text-gray-500 mb-1">
               Browser Image Override
@@ -680,7 +777,6 @@ export default function AgentForm({
               value={browserImage}
               onChange={(e) => setBrowserImage(e.target.value)}
               placeholder={settings?.default_browser_image ?? "claworc/chromium-browser:latest"}
-              disabled={!browserEnabled}
               className="w-full px-3 py-1.5 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 disabled:bg-gray-50 disabled:text-gray-400"
             />
           </div>
@@ -707,6 +803,50 @@ export default function AgentForm({
               placeholder={settings?.default_user_agent || "Browser default"}
               className="w-full px-3 py-1.5 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
+          </div>
+          <div>
+            <label htmlFor="agent-virtual-authenticator" className="block text-xs text-gray-500 mb-1">
+              Virtual Passkey Device
+            </label>
+            <select
+              id="agent-virtual-authenticator"
+              value={virtualAuthenticator}
+              onChange={(e) => setVirtualAuthenticator(e.target.value as VirtualAuthenticator)}
+              className="w-full px-3 py-1.5 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 bg-white"
+            >
+              {VIRTUAL_AUTHENTICATOR_OPTIONS.map((o) => (
+                <option key={o.value} value={o.value}>
+                  {o.label}
+                </option>
+              ))}
+            </select>
+            <p className="text-xs text-gray-400 mt-1">{VIRTUAL_AUTHENTICATOR_HINT}</p>
+          </div>
+          <div>
+            <label className="block text-xs text-gray-500 mb-1">Proxy</label>
+            <div className="flex gap-2">
+              <select
+                value={proxyMode}
+                onChange={(e) => setProxyMode(e.target.value as ProxyMode)}
+                className="px-2 py-1.5 border border-gray-300 rounded-md text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 shrink-0"
+              >
+                <option value="inherit">Default{settings?.default_proxy_url ? "" : " (none)"}</option>
+                <option value="custom">Custom</option>
+                <option value="off">Off</option>
+              </select>
+              {proxyMode === "custom" && (
+                <input
+                  type="text"
+                  value={proxyUrl}
+                  onChange={(e) => setProxyUrl(e.target.value)}
+                  placeholder="http://user:pass@proxy.example.com:8080"
+                  autoComplete="off"
+                  spellCheck={false}
+                  className="flex-1 min-w-0 px-3 py-1.5 border border-gray-300 rounded-md text-sm font-mono focus:outline-none focus:ring-2 focus:ring-blue-500"
+                />
+              )}
+            </div>
+            <p className="mt-1 text-xs text-gray-500">Routes the browser and outbound HTTP through a proxy (http, https or socks5).</p>
           </div>
         </div>
       </div>
@@ -805,7 +945,7 @@ export default function AgentForm({
         <button
           data-testid="create-instance-button"
           type="submit"
-          disabled={loading || !displayName.trim()}
+          disabled={loading || !displayName.trim() || customImageMissing}
           className="px-4 py-2 text-sm font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed"
         >
           {loading ? "Creating..." : "Create"}

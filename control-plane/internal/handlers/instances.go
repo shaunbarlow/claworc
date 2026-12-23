@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -15,12 +16,16 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gluk-w/claworc/control-plane/internal/agentshim"
+	"github.com/gluk-w/claworc/control-plane/internal/agentshim/openclawnative"
 	"github.com/gluk-w/claworc/control-plane/internal/analytics"
+	"github.com/gluk-w/claworc/control-plane/internal/browserauthn"
 	"github.com/gluk-w/claworc/control-plane/internal/config"
 	"github.com/gluk-w/claworc/control-plane/internal/database"
-	"github.com/gluk-w/claworc/control-plane/internal/llmgateway"
+	"github.com/gluk-w/claworc/control-plane/internal/internalproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/middleware"
 	"github.com/gluk-w/claworc/control-plane/internal/orchestrator"
+	"github.com/gluk-w/claworc/control-plane/internal/outboundproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/sshproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/taskmanager"
 	"github.com/gluk-w/claworc/control-plane/internal/utils"
@@ -103,31 +108,35 @@ type modelsConfig struct {
 }
 
 type instanceCreateRequest struct {
-	DisplayName        string                        `json:"display_name"`
-	CPURequest         string                        `json:"cpu_request"`
-	CPULimit           string                        `json:"cpu_limit"`
-	MemoryRequest      string                        `json:"memory_request"`
-	MemoryLimit        string                        `json:"memory_limit"`
-	StorageHomebrew    string                        `json:"storage_homebrew"`
-	StorageHome        string                        `json:"storage_home"`
-	BraveAPIKey        *string                       `json:"brave_api_key"`
-	SearchProvider     *string                       `json:"search_provider"` // "" = inherit; "brave" pins Brave
-	Models             *modelsConfig                 `json:"models"`
-	DefaultModel       string                        `json:"default_model"`
-	ContainerImage     *string                       `json:"container_image"`
-	VNCResolution      *string                       `json:"vnc_resolution"`
-	Timezone           *string                       `json:"timezone"`
-	UserAgent          *string                       `json:"user_agent"`
-	EnabledProviders   []uint                        `json:"enabled_providers"`
-	EnvVarsSet         map[string]string             `json:"env_vars_set"`
-	Slack              *instanceSlackCreateRequest   `json:"slack"`
-	Discord            *instanceDiscordCreateRequest `json:"discord"`
-	BrowserProvider    *string                       `json:"browser_provider"`
-	BrowserImage       *string                       `json:"browser_image"`
-	BrowserIdleMinutes *int                          `json:"browser_idle_minutes"`
-	BrowserStorage     *string                       `json:"browser_storage"`
-	BrowserEnabled     *bool                         `json:"browser_enabled"` // nil = enabled (default)
-	TeamID             *uint                         `json:"team_id"`
+	DisplayName          string                        `json:"display_name"`
+	CPURequest           string                        `json:"cpu_request"`
+	CPULimit             string                        `json:"cpu_limit"`
+	MemoryRequest        string                        `json:"memory_request"`
+	MemoryLimit          string                        `json:"memory_limit"`
+	StorageHomebrew      string                        `json:"storage_homebrew"`
+	StorageHome          string                        `json:"storage_home"`
+	BraveAPIKey          *string                       `json:"brave_api_key"`
+	SearchProvider       *string                       `json:"search_provider"` // "" = inherit; "brave" pins Brave
+	Models               *modelsConfig                 `json:"models"`
+	DefaultModel         string                        `json:"default_model"`
+	ContainerImage       *string                       `json:"container_image"`
+	VNCResolution        *string                       `json:"vnc_resolution"`
+	Timezone             *string                       `json:"timezone"`
+	UserAgent            *string                       `json:"user_agent"`
+	EnabledProviders     []uint                        `json:"enabled_providers"`
+	EnvVarsSet           map[string]string             `json:"env_vars_set"`
+	Slack                *instanceSlackCreateRequest   `json:"slack"`
+	Discord              *instanceDiscordCreateRequest `json:"discord"`
+	BrowserProvider      *string                       `json:"browser_provider"`
+	BrowserImage         *string                       `json:"browser_image"`
+	BrowserIdleMinutes   *int                          `json:"browser_idle_minutes"`
+	BrowserStorage       *string                       `json:"browser_storage"`
+	BrowserEnabled       *bool                         `json:"browser_enabled"` // nil = enabled (default)
+	TeamID               *uint                         `json:"team_id"`
+	AgentType            string                        `json:"agent_type"`            // "" defaults to "openclaw"; validated via agentshim registry
+	VirtualAuthenticator *string                       `json:"virtual_authenticator"` // "" | "platform" | "security_key" | "both"
+	ProxyMode            *string                       `json:"proxy_mode"`            // "inherit" (default) | "custom" | "off"
+	ProxyURL             *string                       `json:"proxy_url"`             // used when proxy_mode is "custom"
 	// Pod placement overrides (admin only). nil means "use the configured
 	// global default" (resolvePlacementDefaults); an explicit value, including
 	// an empty map/slice, overrides it for this instance from creation.
@@ -160,62 +169,68 @@ type modelsResponse struct {
 }
 
 type instanceResponse struct {
-	ID                          uint                      `json:"id"`
-	Name                        string                    `json:"name"`
-	DisplayName                 string                    `json:"display_name"`
-	Status                      string                    `json:"status"`
-	CPURequest                  string                    `json:"cpu_request"`
-	CPULimit                    string                    `json:"cpu_limit"`
-	MemoryRequest               string                    `json:"memory_request"`
-	MemoryLimit                 string                    `json:"memory_limit"`
-	StorageHomebrew             string                    `json:"storage_homebrew"`
-	StorageHome                 string                    `json:"storage_home"`
-	HasBraveOverride            bool                      `json:"has_brave_override"`
-	SearchProvider              string                    `json:"search_provider"` // "" = inherit
-	EffectiveSearchProvider     string                    `json:"effective_search_provider"`
-	Models                      *modelsResponse           `json:"models"`
-	DefaultModel                string                    `json:"default_model"`
-	ContainerImage              *string                   `json:"container_image"`
-	HasImageOverride            bool                      `json:"has_image_override"`
-	VNCResolution               *string                   `json:"vnc_resolution"`
-	HasResolutionOverride       bool                      `json:"has_resolution_override"`
-	Timezone                    *string                   `json:"timezone"`
-	HasTimezoneOverride         bool                      `json:"has_timezone_override"`
-	UserAgent                   *string                   `json:"user_agent"`
-	HasUserAgentOverride        bool                      `json:"has_user_agent_override"`
-	EnvVars                     map[string]string         `json:"env_vars"`
-	HasEnvOverride              bool                      `json:"has_env_override"`
-	RequiresRestart             bool                      `json:"requires_restart,omitempty"`
-	Restarting                  bool                      `json:"restarting,omitempty"`
-	LiveImageInfo               *string                   `json:"live_image_info,omitempty"`
-	StatusMessage               string                    `json:"status_message,omitempty"`
-	AllowedSourceIPs            string                    `json:"allowed_source_ips"`
-	EnabledProviders            []uint                    `json:"enabled_providers"`
-	InstanceProviders           []providerResp            `json:"instance_providers"`
-	ControlURL                  string                    `json:"control_url"`
-	GatewayToken                string                    `json:"gateway_token"`
-	SortOrder                   int                       `json:"sort_order"`
-	CreatedAt                   string                    `json:"created_at"`
-	UpdatedAt                   string                    `json:"updated_at"`
-	IsLegacyEmbedded            bool                      `json:"is_legacy_embedded"`
-	BrowserProvider             string                    `json:"browser_provider,omitempty"`
-	BrowserImage                string                    `json:"browser_image,omitempty"`
-	BrowserIdleMinutes          *int                      `json:"browser_idle_minutes,omitempty"`
-	BrowserStorage              string                    `json:"browser_storage,omitempty"`
-	BrowserActive               bool                      `json:"browser_active"`
-	BrowserEnabled              bool                      `json:"browser_enabled"`
-	TeamID                      uint                      `json:"team_id"`
-	PodAnnotations              map[string]string         `json:"pod_annotations"`
-	NodeSelector                map[string]string         `json:"node_selector"`
-	Tolerations                 []orchestrator.Toleration `json:"tolerations"`
-	Affinity                    string                    `json:"affinity"`
-	ServiceAccountAnnotations   map[string]string         `json:"service_account_annotations"`
-	Ports                       []orchestrator.PortSpec   `json:"ports"`
-	SecretGrants                []database.SecretGrant    `json:"secret_grants"`
-	HasOpenbaoAccess            bool                      `json:"has_openbao_access"`
-	ConnectorMCPEnabled         bool                      `json:"connector_mcp_enabled"`
-	ConnectorAdminAccessEnabled bool                      `json:"connector_admin_access_enabled"`
-	HasConnectorAccess          bool                      `json:"has_connector_access"`
+	ID                          uint                       `json:"id"`
+	Name                        string                     `json:"name"`
+	DisplayName                 string                     `json:"display_name"`
+	Status                      string                     `json:"status"`
+	CPURequest                  string                     `json:"cpu_request"`
+	CPULimit                    string                     `json:"cpu_limit"`
+	MemoryRequest               string                     `json:"memory_request"`
+	MemoryLimit                 string                     `json:"memory_limit"`
+	StorageHomebrew             string                     `json:"storage_homebrew"`
+	StorageHome                 string                     `json:"storage_home"`
+	HasBraveOverride            bool                       `json:"has_brave_override"`
+	SearchProvider              string                     `json:"search_provider"` // "" = inherit
+	EffectiveSearchProvider     string                     `json:"effective_search_provider"`
+	Models                      *modelsResponse            `json:"models"`
+	DefaultModel                string                     `json:"default_model"`
+	ContainerImage              *string                    `json:"container_image"`
+	HasImageOverride            bool                       `json:"has_image_override"`
+	VNCResolution               *string                    `json:"vnc_resolution"`
+	HasResolutionOverride       bool                       `json:"has_resolution_override"`
+	Timezone                    *string                    `json:"timezone"`
+	HasTimezoneOverride         bool                       `json:"has_timezone_override"`
+	UserAgent                   *string                    `json:"user_agent"`
+	HasUserAgentOverride        bool                       `json:"has_user_agent_override"`
+	EnvVars                     map[string]string          `json:"env_vars"`
+	HasEnvOverride              bool                       `json:"has_env_override"`
+	RequiresRestart             bool                       `json:"requires_restart,omitempty"`
+	Restarting                  bool                       `json:"restarting,omitempty"`
+	LiveImageInfo               *string                    `json:"live_image_info,omitempty"`
+	StatusMessage               string                     `json:"status_message,omitempty"`
+	AllowedSourceIPs            string                     `json:"allowed_source_ips"`
+	EnabledProviders            []uint                     `json:"enabled_providers"`
+	InstanceProviders           []providerResp             `json:"instance_providers"`
+	ControlURL                  string                     `json:"control_url"`
+	GatewayToken                string                     `json:"gateway_token"`
+	SortOrder                   int                        `json:"sort_order"`
+	CreatedAt                   string                     `json:"created_at"`
+	UpdatedAt                   string                     `json:"updated_at"`
+	IsLegacyEmbedded            bool                       `json:"is_legacy_embedded"`
+	BrowserProvider             string                     `json:"browser_provider,omitempty"`
+	BrowserImage                string                     `json:"browser_image,omitempty"`
+	BrowserIdleMinutes          *int                       `json:"browser_idle_minutes,omitempty"`
+	BrowserStorage              string                     `json:"browser_storage,omitempty"`
+	BrowserActive               bool                       `json:"browser_active"`
+	TeamID                      uint                       `json:"team_id"`
+	PodAnnotations              map[string]string          `json:"pod_annotations"`
+	NodeSelector                map[string]string          `json:"node_selector"`
+	Tolerations                 []orchestrator.Toleration  `json:"tolerations"`
+	Affinity                    string                     `json:"affinity"`
+	ServiceAccountAnnotations   map[string]string          `json:"service_account_annotations"`
+	Ports                       []orchestrator.PortSpec    `json:"ports"`
+	SecretGrants                []database.SecretGrant     `json:"secret_grants"`
+	HasOpenbaoAccess            bool                       `json:"has_openbao_access"`
+	ConnectorMCPEnabled         bool                       `json:"connector_mcp_enabled"`
+	ConnectorAdminAccessEnabled bool                       `json:"connector_admin_access_enabled"`
+	HasConnectorAccess          bool                       `json:"has_connector_access"`
+	AgentType                   string                     `json:"agent_type"`
+	AgentDisplayName            string                     `json:"agent_display_name"`
+	HasControlUI                bool                       `json:"has_control_ui"`
+	AgentCapabilities           *agentCapabilitiesResponse `json:"agent_capabilities,omitempty"`
+	VirtualAuthenticator        string                     `json:"virtual_authenticator"`
+	ProxyMode                   string                     `json:"proxy_mode"`
+	ProxyURL                    string                     `json:"proxy_url"` // password masked
 }
 
 func generateName(displayName string) string {
@@ -283,8 +298,8 @@ func computeEffectiveModels(mc modelsConfig) []string {
 	return effective
 }
 
-// GatewayProvider holds the virtual auth key, API type, and models for a gateway provider.
-type GatewayProvider struct {
+// LLMProxyProvider holds the virtual key, API type, and models for an LLM proxy provider.
+type LLMProxyProvider struct {
 	Key        string
 	APIType    string
 	BaseURL    string // upstream provider base URL, used to gate host-specific api overrides
@@ -336,7 +351,7 @@ func isNativeOpenAIHost(baseURL string) bool {
 //
 // An explicit per-model api stored on the provider always wins, so an operator
 // can override this inference in either direction.
-func modelDeclaredAPI(gp GatewayProvider, providerAPI string, m database.ProviderModel) string {
+func modelDeclaredAPI(gp LLMProxyProvider, providerAPI string, m database.ProviderModel) string {
 	if m.API != "" {
 		return m.API
 	}
@@ -351,7 +366,7 @@ func modelDeclaredAPI(gp GatewayProvider, providerAPI string, m database.Provide
 
 // buildOpenClawProvidersJSON builds the models.providers JSON for OpenClaw config.
 // It filters catalog providers to only the selected models.
-func buildOpenClawProvidersJSON(models []string, gatewayProviders map[string]GatewayProvider, gatewayPort int) (string, error) {
+func buildOpenClawProvidersJSON(models []string, gatewayProviders map[string]LLMProxyProvider, gatewayPort int) (string, error) {
 	if len(gatewayProviders) == 0 || gatewayPort <= 0 {
 		return "", nil
 	}
@@ -399,7 +414,7 @@ func buildOpenClawProvidersJSON(models []string, gatewayProviders map[string]Gat
 			gpModels = []database.ProviderModel{}
 		}
 		// Resolve the per-model api adapter on a copy: gpModels may alias the
-		// caller's GatewayProvider.Models or a cached catalog slice, and this
+		// caller's LLMProxyProvider.Models or a cached catalog slice, and this
 		// declaration must not mutate either.
 		declaredModels := make([]database.ProviderModel, len(gpModels))
 		copy(declaredModels, gpModels)
@@ -410,7 +425,7 @@ func buildOpenClawProvidersJSON(models []string, gatewayProviders map[string]Gat
 		// client-side JWT decode of apiKey. The gateway translates path/auth/SSE
 		// upstream. The DB record keeps the codex apiType for gateway routing.
 		declaredAPI := apiType
-		if declaredAPI == llmgateway.APITypeOpenAICodexResponses {
+		if declaredAPI == internalproxy.APITypeOpenAICodexResponses {
 			declaredAPI = "openai-responses"
 		}
 		providers[providerKey] = openclawProviderCfg{
@@ -432,12 +447,109 @@ func buildOpenClawProvidersJSON(models []string, gatewayProviders map[string]Gat
 	return string(b), nil
 }
 
-// resolveGatewayProviders builds the providerKey→GatewayProvider map for an instance's enabled
+// resolveLLMProxyProviders builds the providerKey→LLMProxyProvider map for an instance's enabled
 // providers (both global and instance-specific). Each entry includes the virtual auth key,
 // API type, and stored model list.
-func resolveGatewayProviders(inst database.Instance) map[string]GatewayProvider {
+
+// buildLLMRouting translates the resolved effective models + gateway
+// providers into the agent-agnostic LLM routing document (docs/shim.md).
+// Catalog providers are filtered to only the selected models; agent-specific
+// config shapes (e.g. OpenClaw's models.providers JSON) are produced from
+// this document by the agent adapter (see agentshim/openclawnative).
+func buildLLMRouting(models []string, gatewayProviders map[string]LLMProxyProvider, gatewayPort int) agentshim.LLMRouting {
+	enabled := audioTranscriptionEnabled()
+	routing := agentshim.LLMRouting{
+		AudioTranscription: &enabled,
+		Style:              "openai",
+		FallbackModels:     []string{},
+	}
+	if gatewayPort > 0 {
+		routing.ProxyURL = fmt.Sprintf("http://127.0.0.1:%d", gatewayPort)
+	}
+	if len(models) > 0 {
+		routing.DefaultModel = models[0]
+		routing.FallbackModels = models[1:]
+	}
+
+	if len(gatewayProviders) == 0 || routing.ProxyURL == "" {
+		return routing
+	}
+
+	effectiveSet := make(map[string]struct{}, len(models))
+	for _, m := range models {
+		effectiveSet[m] = struct{}{}
+	}
+
+	for providerKey, gp := range gatewayProviders {
+		apiType := gp.APIType
+		if apiType == "" {
+			apiType = "openai-completions"
+		}
+		var gpModels []database.ProviderModel
+		if gp.CatalogKey != "" {
+			var allModels []database.ProviderModel
+			if len(gp.Models) > 0 {
+				allModels = gp.Models
+			} else {
+				allModels = getCatalogModels(gp.CatalogKey)
+			}
+			for _, m := range allModels {
+				if _, ok := effectiveSet[providerKey+"/"+m.ID]; ok {
+					gpModels = append(gpModels, m)
+				}
+			}
+			// A provider declared with an empty model list is useless to
+			// OpenClaw -- it can't route a single call through it -- and the
+			// config shrink that comes with it trips OpenClaw's size-drop
+			// write guard, which rejects the whole models.providers write and
+			// leaves the agent with `"models": {}`. That is the normal state
+			// for a provider nobody has picked models for yet (one that was
+			// just added), so declare its full catalog instead of nothing.
+			// Restricting which models an agent may actually use is the job of
+			// the agents.defaults.models allowlist, not of this declaration.
+			if len(gpModels) == 0 {
+				gpModels = allModels
+			}
+		} else if len(gp.Models) > 0 {
+			gpModels = gp.Models
+		}
+		refs := make([]agentshim.ModelRef, 0, len(gpModels))
+		for _, m := range gpModels {
+			ref := agentshim.ModelRef{
+				ID:        m.ID,
+				Default:   providerKey+"/"+m.ID == routing.DefaultModel,
+				Name:      m.Name,
+				API:       modelDeclaredAPI(gp, apiType, m),
+				Reasoning: m.Reasoning,
+				Input:     append([]string(nil), m.Input...),
+			}
+			if m.ContextWindow != nil {
+				ref.ContextWindow = *m.ContextWindow
+			}
+			if m.MaxTokens != nil {
+				ref.MaxTokens = *m.MaxTokens
+			}
+			if m.Cost != nil {
+				ref.Cost = &agentshim.ModelCost{Input: m.Cost.Input, Output: m.Cost.Output, CacheRead: m.Cost.CacheRead, CacheWrite: m.Cost.CacheWrite}
+			}
+			refs = append(refs, ref)
+		}
+		routing.Providers = append(routing.Providers, agentshim.ProviderRoute{
+			Key:     providerKey,
+			APIKey:  gp.Key,
+			APIType: apiType,
+			Models:  refs,
+		})
+	}
+	return routing
+}
+
+// resolveLLMProviders builds the providerKey→LLMProxyProvider map for an instance's enabled
+// providers (both global and instance-specific). Each entry includes the virtual key,
+// API type, and stored model list.
+func resolveLLMProviders(inst database.Instance) map[string]LLMProxyProvider {
 	enabledIDs := parseEnabledProviders(inst.EnabledProviders)
-	gatewayKeys := llmgateway.GetInstanceGatewayKeys(inst.ID)
+	gatewayKeys := internalproxy.GetInstanceVirtualKeys(inst.ID)
 
 	var providers []database.LLMProvider
 	if len(enabledIDs) > 0 {
@@ -453,13 +565,13 @@ func resolveGatewayProviders(inst database.Instance) map[string]GatewayProvider 
 		return nil
 	}
 
-	result := make(map[string]GatewayProvider, len(providers))
+	result := make(map[string]LLMProxyProvider, len(providers))
 	for _, p := range providers {
 		gk, ok := gatewayKeys[p.ID]
 		if !ok {
 			continue
 		}
-		result[p.Key] = GatewayProvider{
+		result[p.Key] = LLMProxyProvider{
 			Key:        gk,
 			APIType:    p.APIType,
 			BaseURL:    p.BaseURL,
@@ -612,6 +724,12 @@ func instanceToResponse(inst database.Instance, status string) instanceResponse 
 		ports = []orchestrator.PortSpec{}
 	}
 
+	agentType := inst.EffectiveAgentType()
+	agentEntry, agentKnown := agentshim.Get(agentType)
+	if !agentKnown {
+		agentEntry.DisplayName = agentType // surface the raw type rather than ""
+	}
+
 	return instanceResponse{
 		ID:                          inst.ID,
 		Name:                        inst.Name,
@@ -653,7 +771,6 @@ func instanceToResponse(inst database.Instance, status string) instanceResponse 
 		BrowserIdleMinutes:          inst.BrowserIdleMinutes,
 		BrowserStorage:              inst.BrowserStorage,
 		BrowserActive:               inst.BrowserActive,
-		BrowserEnabled:              inst.BrowserEnabled,
 		TeamID:                      inst.TeamID,
 		PodAnnotations:              podAnnotations,
 		NodeSelector:                nodeSelector,
@@ -666,6 +783,12 @@ func instanceToResponse(inst database.Instance, status string) instanceResponse 
 		ConnectorMCPEnabled:         inst.ConnectorMCPEnabled,
 		ConnectorAdminAccessEnabled: inst.ConnectorAdminAccessEnabled,
 		HasConnectorAccess:          inst.ConnectorRuntimeToken != "",
+		AgentType:                   agentType,
+		AgentDisplayName:            agentEntry.DisplayName,
+		HasControlUI:                agentEntry.HasControlUI,
+		VirtualAuthenticator:        inst.VirtualAuthenticator,
+		ProxyMode:                   proxyModeOrDefault(inst.ProxyMode),
+		ProxyURL:                    outboundproxy.MaskEncrypted(inst.ProxyURL),
 	}
 }
 
@@ -754,6 +877,13 @@ func getEffectiveUserAgent(inst database.Instance) string {
 	return ""
 }
 
+func proxyModeOrDefault(mode string) string {
+	if mode == "" {
+		return outboundproxy.ModeInherit
+	}
+	return mode
+}
+
 // restartInstanceAsync restarts a running instance in the background,
 // rebuilding its container with current config and shared folder mounts.
 // Safe to call for stopped instances (no-op if status is not "running").
@@ -805,8 +935,11 @@ func restartInstanceAsyncWithToast(inst database.Instance, userID uint, title, m
 		title, message,
 		func(ctx context.Context) {
 			params := buildCreateParams(inst)
+			// A restart re-creates the container, possibly from a re-pulled
+			// image: re-probe the agent afterwards.
+			defer invalidateAgentCaches(inst.ID)
 			if err := orch.RestartInstance(ctx, inst.Name, params); err != nil {
-				log.Printf("Failed to restart instance %d: %v", inst.ID, err)
+				log.Printf("Failed to restart instance %d: %s", inst.ID, utils.SanitizeForLog(err.Error()))
 				setStatusMessage(inst.ID, fmt.Sprintf("Failed: %v", err))
 				database.DB.Model(&database.Instance{}).Where("id = ?", inst.ID).Updates(map[string]interface{}{
 					"status":     "error",
@@ -814,6 +947,22 @@ func restartInstanceAsyncWithToast(inst database.Instance, userID uint, title, m
 				})
 			}
 		})
+}
+
+// injectConnectionSecret ensures the instance has a connection secret (lazily
+// generating + persisting one on first use) and injects it as the reserved
+// CLAWORC_CONNECTION_SECRET env var. Called on every (re)create so the secret is
+// always present in the running container. Best-effort: a failure here only
+// means the instance can't reach the Composio broker until the next start.
+func injectConnectionSecret(envVars map[string]string, instanceID uint) {
+	secret, _, err := internalproxy.EnsureConnectionSecret(instanceID)
+	if err != nil {
+		log.Printf("Failed to ensure connection secret for instance %d: %v", instanceID, err)
+		return
+	}
+	if secret != "" {
+		envVars["CLAWORC_CONNECTION_SECRET"] = secret
+	}
 }
 
 // instancePlacementFields groups the JSON-encoded placement/service columns
@@ -846,6 +995,62 @@ func instancePlacementParams(inst database.Instance) instancePlacementFields {
 	json.Unmarshal([]byte(inst.ServiceAccountAnnotations), &f.ServiceAccountAnnotations)
 	json.Unmarshal([]byte(inst.Ports), &f.Ports)
 	return f
+}
+
+// applyReservedAgentEnv injects the reserved system env vars for the
+// instance's agent type into envVars. Applied after user env vars so they can
+// never be shadowed (see ReservedEnvVarNames).
+//
+// Every agent type gets the shim-contract variables (docs/shim.md):
+// CLAWORC_INSTANCE_ID, CLAWORC_AGENT_TOKEN (the same secret that has always
+// served as the OpenClaw gateway token), CLAWORC_LLM_PROXY_URL, and
+// CLAWORC_INITIAL_LLM_CONFIG (the agentshim.LLMRouting JSON applied by the
+// image's configure-llm at first boot). Adapters may register extra legacy
+// variables via agentshim.RegisterLegacyEnv (OpenClaw keeps
+// OPENCLAW_GATEWAY_TOKEN / OPENCLAW_INITIAL_* for pre-shim images).
+func applyReservedAgentEnv(envVars map[string]string, inst database.Instance, agentTokenPlain string) {
+	envVars["CLAWORC_INSTANCE_ID"] = fmt.Sprintf("%d", inst.ID)
+	injectConnectionSecret(envVars, inst.ID)
+	if agentTokenPlain != "" {
+		envVars["CLAWORC_AGENT_TOKEN"] = agentTokenPlain
+	}
+	if config.Cfg.InternalProxyPort > 0 {
+		envVars["CLAWORC_LLM_PROXY_URL"] = fmt.Sprintf("http://127.0.0.1:%d", config.Cfg.InternalProxyPort)
+	}
+
+	routing := buildLLMRouting(resolveInstanceModels(inst), resolveLLMProviders(inst), config.Cfg.InternalProxyPort)
+	// The image can't be probed before it boots, so the first-boot document
+	// uses the registry's static styles; ConfigureInstance re-applies the
+	// routing with the live meta styles once the agent is up.
+	if entry, ok := agentshim.Get(inst.EffectiveAgentType()); ok {
+		routing.Style = agentshim.PickLLMStyle(entry.StaticCapabilities.LLMStyles)
+	}
+	if b, err := json.Marshal(routing); err == nil {
+		envVars["CLAWORC_INITIAL_LLM_CONFIG"] = string(b)
+	}
+
+	// Adapter-specific backward-compat variables (e.g. OpenClaw's legacy
+	// OPENCLAW_* seeds for pre-shim images), registered by the adapter.
+	for k, v := range agentshim.LegacyEnv(inst.EffectiveAgentType(), routing, agentTokenPlain) {
+		envVars[k] = v
+	}
+
+	// Outbound proxy (HTTP_PROXY & co). Applied after user env vars so a
+	// configured proxy wins; extends rather than replaces a user NO_PROXY.
+	outboundproxy.ApplyAgentEnv(envVars, outboundproxy.Effective(inst))
+}
+
+// decryptedGatewayToken returns the instance's decrypted agent auth token,
+// or "" when unset/undecryptable.
+func decryptedGatewayToken(inst database.Instance) string {
+	if inst.GatewayToken == "" {
+		return ""
+	}
+	plain, err := utils.Decrypt(inst.GatewayToken)
+	if err != nil {
+		return ""
+	}
+	return plain
 }
 
 // buildCreateParams constructs orchestrator.CreateParams from a database Instance.
@@ -907,6 +1112,7 @@ func buildCreateParams(inst database.Instance) orchestrator.CreateParams {
 	for k, v := range buildOpenbaoEnvVars(&inst) {
 		envVars[k] = v
 	}
+	applyReservedAgentEnv(envVars, inst, decryptedGatewayToken(inst))
 
 	placement := instancePlacementParams(inst)
 
@@ -1055,6 +1261,15 @@ func CreateInstance(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Agent type: default "openclaw", validated against the static registry.
+	if body.AgentType == "" {
+		body.AgentType = agentshim.TypeOpenClaw
+	}
+	if err := agentshim.Validate(body.AgentType); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	// Target team must be specified. Non-admins must be a manager of it.
 	caller := middleware.GetUser(r)
 	var teamID uint
@@ -1149,15 +1364,13 @@ func CreateInstance(w http.ResponseWriter, r *http.Request) {
 	if body.ContainerImage != nil {
 		containerImage = *body.ContainerImage
 	}
-	// Populate the new slim agent image as the default for newly-created
-	// instances. Existing rows with empty ContainerImage keep resolving via
+	// Image resolution: explicit image → the selected agent type's default
+	// (openclaw → legacy default_agent_image; others → default_agent_images
+	// map). Existing rows with empty ContainerImage keep resolving via
 	// default_container_image (which seeds to the legacy combined image), but
-	// any instance created from now on opts into the on-demand browser-pod
-	// layout unless the caller passes an explicit container_image override.
+	// any instance created from now on stores the resolved default explicitly.
 	if containerImage == "" {
-		if def, err := database.GetSetting("default_agent_image"); err == nil && def != "" {
-			containerImage = def
-		}
+		containerImage = agentshim.DefaultImage(body.AgentType, database.GetSetting)
 	}
 	var vncResolution string
 	if body.VNCResolution != nil {
@@ -1170,6 +1383,38 @@ func CreateInstance(w http.ResponseWriter, r *http.Request) {
 	var userAgent string
 	if body.UserAgent != nil {
 		userAgent = *body.UserAgent
+	}
+	var virtualAuthenticator string
+	if body.VirtualAuthenticator != nil {
+		if !browserauthn.ValidSetting(*body.VirtualAuthenticator) {
+			writeError(w, http.StatusBadRequest, "Invalid virtual_authenticator (use \"\", platform, security_key or both)")
+			return
+		}
+		virtualAuthenticator = *body.VirtualAuthenticator
+	}
+	var proxyMode, proxyURL string
+	if body.ProxyMode != nil {
+		proxyMode = *body.ProxyMode
+	}
+	if !outboundproxy.ValidMode(proxyMode) {
+		writeError(w, http.StatusBadRequest, "Invalid proxy_mode (use inherit, custom or off)")
+		return
+	}
+	if proxyMode == outboundproxy.ModeCustom {
+		submitted := ""
+		if body.ProxyURL != nil {
+			submitted = *body.ProxyURL
+		}
+		enc, _, err := outboundproxy.PrepareUpdate(submitted, "")
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if enc == "" {
+			writeError(w, http.StatusBadRequest, "proxy_url is required when proxy_mode is custom")
+			return
+		}
+		proxyURL = enc
 	}
 	var browserProvider, browserImage, browserStorage string
 	var browserIdleMinutes *int
@@ -1185,7 +1430,11 @@ func CreateInstance(w http.ResponseWriter, r *http.Request) {
 	if body.BrowserIdleMinutes != nil {
 		browserIdleMinutes = body.BrowserIdleMinutes
 	}
-	browserEnabled := body.BrowserEnabled == nil || *body.BrowserEnabled
+	if body.BrowserEnabled != nil && !*body.BrowserEnabled {
+		writeError(w, http.StatusGone, "browser_enabled gate is no longer supported")
+		return
+	}
+	browserEnabled := true
 
 	// Serialize models config
 	var modelsConfigJSON string
@@ -1371,6 +1620,10 @@ func CreateInstance(w http.ResponseWriter, r *http.Request) {
 		ServiceAccountAnnotations:   serviceAccountAnnotations,
 		Ports:                       ports,
 		SecretGrants:                secretGrantsJSON,
+		AgentType:                   body.AgentType,
+		VirtualAuthenticator:        virtualAuthenticator,
+		ProxyMode:                   proxyMode,
+		ProxyURL:                    proxyURL,
 	}
 
 	if err := database.DB.Create(&inst).Error; err != nil {
@@ -1397,25 +1650,11 @@ func CreateInstance(w http.ResponseWriter, r *http.Request) {
 	// Pre-create virtual keys so we can pass initial config to the container.
 	// This eliminates the race where messages arrive before providers are configured.
 	allIDs := allProviderIDsForInstance(inst.ID, enabledProviders)
-	if err := llmgateway.EnsureKeysForInstance(inst.ID, allIDs); err != nil {
+	if err := internalproxy.EnsureKeysForInstance(inst.ID, allIDs); err != nil {
 		log.Printf("Failed to ensure LLM gateway keys for instance %d: %s", inst.ID, utils.SanitizeForLog(err.Error()))
 	}
 	models := resolveInstanceModels(inst)
-	gatewayProviders := resolveGatewayProviders(inst)
-
-	// Build one initial OpenClaw config transaction so the gateway sees its
-	// provider declaration and provider-qualified default model together on its
-	// first boot. Separate bootstrap writes fail OpenClaw validation because the
-	// model is checked before its custom provider has been registered.
-	initialProvidersJSON, err := buildOpenClawProvidersJSON(models, gatewayProviders, config.Cfg.LLMGatewayPort)
-	if err != nil {
-		log.Printf("Failed to build initial gateway providers for instance %d: %s", inst.ID, utils.SanitizeForLog(err.Error()))
-	}
-	initialConfigBatch, err := buildOpenClawConfigBatch(models, initialProvidersJSON, audioTranscriptionEnabled())
-	if err != nil {
-		log.Printf("Failed to build initial OpenClaw config batch for instance %d: %s", inst.ID, utils.SanitizeForLog(err.Error()))
-		initialConfigBatch = ""
-	}
+	gatewayProviders := resolveLLMProviders(inst)
 
 	// Launch container creation asynchronously (image pull can take minutes).
 	// callerID is read here, not inside the closure: r is not safe to touch
@@ -1468,11 +1707,6 @@ func CreateInstance(w http.ResponseWriter, r *http.Request) {
 			if gatewayTokenPlain != "" {
 				params.EnvVars["OPENCLAW_GATEWAY_TOKEN"] = gatewayTokenPlain
 			}
-			// Models/providers are resolved outside buildCreateParams because
-			// they depend on the LLM gateway keys minted just above.
-			if initialConfigBatch != "" {
-				params.EnvVars["OPENCLAW_INITIAL_CONFIG_BATCH"] = initialConfigBatch
-			}
 			params.OnProgress = func(msg string) { setStatusMessage(inst.ID, msg) }
 
 			err := orch.CreateInstance(ctx, params)
@@ -1496,27 +1730,24 @@ func CreateInstance(w http.ResponseWriter, r *http.Request) {
 				log.Printf("Failed to get SSH connection for instance %d during configure: %v", inst.ID, err)
 				return
 			}
-			ConfigureInstance(ctx, orch, sshproxy.NewSSHInstance(sshClient), inst.Name, models, gatewayProviders, config.Cfg.LLMGatewayPort)
-			// The agent image bakes browser.enabled=true into the OpenClaw
-			// config; instances created with the browser disabled get false
-			// pushed so OpenClaw never dials the (gated) CDP tunnel.
-			if !inst.BrowserEnabled {
-				applyBrowserEnabledConfig(ctx, sshproxy.NewSSHInstance(sshClient), inst.Name, false)
-			}
+			ConfigureInstance(ctx, orch, inst.ID, inst.Name, models, gatewayProviders, config.Cfg.InternalProxyPort)
+			deployActiveConnectionSkills(inst.ID)
 			// Seed the builtin memory config (search provider/knobs,
 			// shared-folder extraPaths) so first boot matches the resolved
 			// defaults + overrides.
-			applyMemoryConfig(ctx, sshproxy.NewSSHInstance(sshClient), inst.Name, buildMemoryConfig(&inst))
-			// Seed the search-provider config (Brave plugin install + config, or
-			// nothing when no managed provider is selected) so first boot matches
-			// the resolved defaults + overrides. BRAVE_API_KEY itself already rode
-			// the container env via buildCreateParams above.
-			applySearchConfig(ctx, sshproxy.NewSSHInstance(sshClient), inst.Name, &inst)
-			// Seed mcp.servers.open-connector when this instance opted into
-			// ConnectorMCPEnabled at creation and a token was minted above (see
-			// ensureInstanceConnectorToken(ctx, &fresh) call before buildCreateParams);
-			// no-ops (unsets, harmlessly) otherwise.
-			applyConnectorMCPConfig(ctx, sshproxy.NewSSHInstance(sshClient), inst.Name, &inst)
+			if inst.EffectiveAgentType() == agentshim.TypeOpenClaw {
+				applyMemoryConfig(ctx, openclawnative.NewSSHInstance(sshClient), inst.Name, buildMemoryConfig(&inst))
+				// Seed the search-provider config (Brave plugin install + config, or
+				// nothing when no managed provider is selected) so first boot matches
+				// the resolved defaults + overrides. BRAVE_API_KEY itself already rode
+				// the container env via buildCreateParams above.
+				applySearchConfig(ctx, openclawnative.NewSSHInstance(sshClient), inst.Name, &inst)
+				// Seed mcp.servers.open-connector when this instance opted into
+				// ConnectorMCPEnabled at creation and a token was minted above (see
+				// ensureInstanceConnectorToken(ctx, &fresh) call before buildCreateParams);
+				// no-ops (unsets, harmlessly) otherwise.
+				applyConnectorMCPConfig(ctx, openclawnative.NewSSHInstance(sshClient), inst.Name, &inst)
+			}
 
 			// Final catch for the provisioning window. Everything written to
 			// the row before the spec was built is already in the container
@@ -1594,6 +1825,15 @@ func GetInstance(w http.ResponseWriter, r *http.Request) {
 	}
 	status := resolveStatus(&inst, orchStatus)
 	resp := instanceToResponse(inst, status)
+	// Agent capabilities — detail responses only. Live (the agent's shim
+	// meta, cached) when the instance is running and reachable; otherwise the
+	// static registry placeholder for its type.
+	if caps, ok := liveAgentCapabilities(r.Context(), inst, status); ok {
+		resp.AgentCapabilities = toAgentCapabilitiesResponse(caps)
+		resp.HasControlUI = caps.ControlUI
+	} else if entry, ok := agentshim.Get(inst.EffectiveAgentType()); ok {
+		resp.AgentCapabilities = toAgentCapabilitiesResponse(entry.StaticCapabilities)
+	}
 	if orch != nil {
 		if info, err := orch.GetInstanceImageInfo(r.Context(), inst.Name); err == nil && info != "" {
 			resp.LiveImageInfo = &info
@@ -1603,20 +1843,24 @@ func GetInstance(w http.ResponseWriter, r *http.Request) {
 }
 
 type instanceUpdateRequest struct {
+	AgentType                 *string                    `json:"agent_type"` // validated via agentshim registry
 	BraveAPIKey               *string                    `json:"brave_api_key"`
 	SearchProvider            *string                    `json:"search_provider"` // "" clears the override; "brave" pins Brave
 	Models                    *modelsConfig              `json:"models"`
 	DefaultModel              *string                    `json:"default_model"`
 	Timezone                  *string                    `json:"timezone"`
 	UserAgent                 *string                    `json:"user_agent"`
-	AllowedSourceIPs          *string                    `json:"allowed_source_ips"` // admin only: comma-separated IPs/CIDRs
-	EnabledProviders          *[]uint                    `json:"enabled_providers"`  // admin only: LLM gateway provider IDs
-	DisplayName               *string                    `json:"display_name"`       // admin only
-	CPURequest                *string                    `json:"cpu_request"`        // admin only
-	CPULimit                  *string                    `json:"cpu_limit"`          // admin only
-	MemoryRequest             *string                    `json:"memory_request"`     // admin only
-	MemoryLimit               *string                    `json:"memory_limit"`       // admin only
-	VNCResolution             *string                    `json:"vnc_resolution"`     // admin only
+	VirtualAuthenticator      *string                    `json:"virtual_authenticator"` // "" | "platform" | "security_key" | "both"
+	ProxyMode                 *string                    `json:"proxy_mode"`            // "inherit" | "custom" | "off"
+	ProxyURL                  *string                    `json:"proxy_url"`             // masked value echoed back = unchanged
+	AllowedSourceIPs          *string                    `json:"allowed_source_ips"`    // admin only: comma-separated IPs/CIDRs
+	EnabledProviders          *[]uint                    `json:"enabled_providers"`     // admin only: LLM gateway provider IDs
+	DisplayName               *string                    `json:"display_name"`          // admin only
+	CPURequest                *string                    `json:"cpu_request"`           // admin only
+	CPULimit                  *string                    `json:"cpu_limit"`             // admin only
+	MemoryRequest             *string                    `json:"memory_request"`        // admin only
+	MemoryLimit               *string                    `json:"memory_limit"`          // admin only
+	VNCResolution             *string                    `json:"vnc_resolution"`        // admin only
 	EnvVarsSet                map[string]string          `json:"env_vars_set"`
 	EnvVarsUnset              []string                   `json:"env_vars_unset"`
 	BrowserProvider           *string                    `json:"browser_provider"`            // non-legacy only
@@ -1705,6 +1949,19 @@ func UpdateInstance(w http.ResponseWriter, r *http.Request) {
 		inst.SearchProvider = *body.SearchProvider
 	}
 
+	// Update agent type (validated against the static registry). Takes effect
+	// on the next restart/image update — the running container is untouched.
+	if body.AgentType != nil && *body.AgentType != "" {
+		if err := agentshim.Validate(*body.AgentType); err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if *body.AgentType != inst.EffectiveAgentType() {
+			database.DB.Model(&inst).Update("agent_type", *body.AgentType)
+			invalidateAgentCaches(inst.ID)
+		}
+	}
+
 	// Update Brave API key
 	if body.BraveAPIKey != nil {
 		searchChanged = true
@@ -1753,6 +2010,70 @@ func UpdateInstance(w http.ResponseWriter, r *http.Request) {
 	// Update user agent
 	if body.UserAgent != nil {
 		database.DB.Model(&inst).Update("user_agent", *body.UserAgent)
+	}
+
+	// Update the virtual WebAuthn authenticator. Applied live to a running
+	// browser (no restart needed); stored passkeys are kept when turned off.
+	if body.VirtualAuthenticator != nil && *body.VirtualAuthenticator != inst.VirtualAuthenticator {
+		if !browserauthn.ValidSetting(*body.VirtualAuthenticator) {
+			writeError(w, http.StatusBadRequest, "Invalid virtual_authenticator (use \"\", platform, security_key or both)")
+			return
+		}
+		database.DB.Model(&inst).Update("virtual_authenticator", *body.VirtualAuthenticator)
+		inst.VirtualAuthenticator = *body.VirtualAuthenticator
+		if BrowserAuthn != nil {
+			instanceID := inst.ID
+			go func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+				defer cancel()
+				if err := BrowserAuthn.Reload(ctx, instanceID); err != nil {
+					log.Printf("virtual authenticator reload for instance %d: %v", instanceID, err)
+				}
+			}()
+		}
+	}
+
+	// Update outbound proxy. Like env vars, it only reaches the container on
+	// (re)create, so a real change triggers the auto-restart below.
+	proxyChanged := false
+	if body.ProxyMode != nil || body.ProxyURL != nil {
+		before := outboundproxy.Effective(inst)
+		updates := map[string]interface{}{}
+		mode := inst.ProxyMode
+		if body.ProxyMode != nil {
+			if !outboundproxy.ValidMode(*body.ProxyMode) {
+				writeError(w, http.StatusBadRequest, "Invalid proxy_mode (use inherit, custom or off)")
+				return
+			}
+			mode = *body.ProxyMode
+			updates["proxy_mode"] = mode
+		}
+		if body.ProxyURL != nil {
+			enc, changed, err := outboundproxy.PrepareUpdate(*body.ProxyURL, inst.ProxyURL)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			if changed {
+				updates["proxy_url"] = enc
+			}
+		}
+		storedURL := inst.ProxyURL
+		if v, ok := updates["proxy_url"]; ok {
+			storedURL = v.(string)
+		}
+		if mode == outboundproxy.ModeCustom && storedURL == "" {
+			writeError(w, http.StatusBadRequest, "proxy_url is required when proxy_mode is custom")
+			return
+		}
+		if len(updates) > 0 {
+			if err := database.DB.Model(&inst).Updates(updates).Error; err != nil {
+				writeError(w, http.StatusInternalServerError, "Failed to save proxy settings")
+				return
+			}
+			inst.ProxyMode, inst.ProxyURL = mode, storedURL
+			proxyChanged = outboundproxy.Effective(inst) != before
+		}
 	}
 
 	// Browser-pod settings (only meaningful for non-legacy instances).
@@ -1808,7 +2129,7 @@ func UpdateInstance(w http.ResponseWriter, r *http.Request) {
 		b, _ := json.Marshal(*body.EnabledProviders)
 		database.DB.Model(&inst).Update("enabled_providers", string(b))
 		allIDs := allProviderIDsForInstance(inst.ID, *body.EnabledProviders)
-		if err := llmgateway.EnsureKeysForInstance(inst.ID, allIDs); err != nil {
+		if err := internalproxy.EnsureKeysForInstance(inst.ID, allIDs); err != nil {
 			log.Printf("Failed to ensure LLM gateway keys for instance %d: %s", inst.ID, utils.SanitizeForLog(err.Error()))
 		}
 	}
@@ -2093,17 +2414,17 @@ func UpdateInstance(w http.ResponseWriter, r *http.Request) {
 
 	if orch != nil && orchStatus == "running" {
 		models := resolveInstanceModels(inst)
-		gatewayProviders := resolveGatewayProviders(inst)
+		gatewayProviders := resolveLLMProviders(inst)
 		instID := inst.ID
 		instName := inst.Name
 		go func() {
 			bgCtx := context.Background()
-			sshClient, err := SSHMgr.WaitForSSH(bgCtx, instID, 30*time.Second)
-			if err != nil {
+			if _, err := SSHMgr.WaitForSSH(bgCtx, instID, 30*time.Second); err != nil {
 				log.Printf("Failed to get SSH connection for instance %d during configure: %v", instID, err)
 				return
 			}
-			ConfigureInstance(bgCtx, orch, sshproxy.NewSSHInstance(sshClient), instName, models, gatewayProviders, config.Cfg.LLMGatewayPort)
+			ConfigureInstance(bgCtx, orch, instID, instName, models, gatewayProviders, config.Cfg.InternalProxyPort)
+			deployActiveConnectionSkills(instID)
 		}()
 	}
 
@@ -2127,9 +2448,19 @@ func UpdateInstance(w http.ResponseWriter, r *http.Request) {
 			status = "restarting"
 		}
 	}
+	if proxyChanged && !restarting && status == "running" {
+		restartInstanceAsync(inst, callerID(r))
+		restarting = true
+		status = "restarting"
+	}
+	if proxyChanged {
+		// A running browser pod keeps its spawn-time env; recycle it so the
+		// next open picks up the new proxy.
+		stopBrowserSessionAsync(inst.ID)
+	}
 
 	resp := instanceToResponse(inst, status)
-	if envVarsChanged && (restarting || status == "running") {
+	if (envVarsChanged || proxyChanged) && (restarting || status == "running") {
 		resp.RequiresRestart = true
 	}
 	resp.Restarting = restarting
@@ -2269,6 +2600,7 @@ func UpdateInstanceImage(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			log.Printf("Image updated successfully for instance %d", instID)
+			invalidateAgentCaches(instID)
 			database.DB.Model(&database.Instance{}).Where("id = ?", instID).Updates(map[string]interface{}{
 				"status":     "running",
 				"updated_at": time.Now().UTC(),
@@ -2315,6 +2647,11 @@ func DeleteInstance(w http.ResponseWriter, r *http.Request) {
 		// Tear down the on-demand browser pod first so its container/volume
 		// don't outlive the agent. Best-effort: a failure here shouldn't
 		// block the agent cleanup or DB delete.
+		// Stop the authenticator manager while the browser is still reachable
+		// so its final reconcile doesn't wait on a pod that's being deleted.
+		if BrowserAuthn != nil {
+			BrowserAuthn.Stop(inst.ID)
+		}
 		if BrowserAdmin != nil {
 			if err := BrowserAdmin.DeleteBrowserPod(r.Context(), inst.ID); err != nil {
 				log.Printf("Failed to delete browser pod for %s: %v", utils.SanitizeForLog(inst.Name), err)
@@ -2327,13 +2664,36 @@ func DeleteInstance(w http.ResponseWriter, r *http.Request) {
 	if err := database.DeleteBrowserSession(inst.ID); err != nil {
 		log.Printf("Failed to delete browser session row for %s: %v", utils.SanitizeForLog(inst.Name), err)
 	}
+	if BrowserAuthn != nil {
+		BrowserAuthn.Stop(inst.ID) // no-op if already stopped above
+	}
+	if err := database.DeleteBrowserPasskeysForInstance(inst.ID); err != nil {
+		log.Printf("Failed to delete browser passkeys for %s: %v", utils.SanitizeForLog(inst.Name), err)
+	}
 
 	// Delete instance-specific providers (API key is on the provider row)
 	database.DB.Where("instance_id = ?", inst.ID).Delete(&database.LLMProvider{})
 
 	// Delete associated gateway keys
-	database.DB.Where("instance_id = ?", inst.ID).Delete(&database.LLMGatewayKey{})
+	database.DB.Where("instance_id = ?", inst.ID).Delete(&database.LLMProxyKey{})
+
+	// Best-effort: remove the instance's Composio connected accounts upstream,
+	// then drop the local connection rows.
+	if client, ok := composioClient(); ok {
+		var conns []database.ComposioConnection
+		database.DB.Where("instance_id = ?", inst.ID).Find(&conns)
+		for _, c := range conns {
+			if c.ComposioConnectedAccountID != "" {
+				if err := client.DeleteConnectedAccount(r.Context(), c.ComposioConnectedAccountID); err != nil {
+					log.Printf("Failed to delete Composio connected account %s for instance %d: %v", c.ComposioConnectedAccountID, inst.ID, err)
+				}
+			}
+		}
+	}
+	database.DB.Where("instance_id = ?", inst.ID).Delete(&database.ComposioConnection{})
+
 	database.DB.Delete(&inst)
+	invalidateAgentCaches(inst.ID)
 	var remaining int64
 	database.DB.Model(&database.Instance{}).Count(&remaining)
 	analytics.Track(r.Context(), analytics.EventInstanceDeleted, map[string]any{
@@ -2463,6 +2823,7 @@ func RestartInstance(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		clearInstanceHostKey(inst.ID, "restart")
+		invalidateAgentCaches(inst.ID)
 	}
 
 	database.DB.Model(&inst).Updates(map[string]interface{}{
@@ -2501,20 +2862,25 @@ func GetInstanceConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := SSHMgr.EnsureConnectedWithIPCheck(r.Context(), inst.ID, orch, inst.AllowedSourceIPs)
+	client, err := agentshim.DefaultFactory().ForInstance(r.Context(), inst.ID)
 	if err != nil {
-		log.Printf("Failed to get SSH connection for instance %d: %v", inst.ID, err)
-		writeError(w, http.StatusBadGateway, fmt.Sprintf("SSH connection failed: %v", err))
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to resolve agent client: %v", err))
 		return
 	}
 
-	content, err := sshproxy.ReadFile(client, orchestrator.PathOpenClawConfig)
+	content, language, err := client.GetConfig(r.Context(), "")
 	if err != nil {
+		var te *agentshim.TransportError
+		if errors.As(err, &te) {
+			log.Printf("Failed to get SSH connection for instance %d: %v", inst.ID, err)
+			writeError(w, http.StatusBadGateway, fmt.Sprintf("SSH connection failed: %v", te.Err))
+			return
+		}
 		writeError(w, http.StatusServiceUnavailable, "Instance must be running to read config")
 		return
 	}
 
-	writeJSON(w, http.StatusOK, map[string]string{"config": string(content)})
+	writeJSON(w, http.StatusOK, map[string]string{"config": content, "language": language})
 }
 
 func UpdateInstanceConfig(w http.ResponseWriter, r *http.Request) {
@@ -2529,12 +2895,6 @@ func UpdateInstanceConfig(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
-		return
-	}
-
-	// Validate JSON
-	if !json.Valid([]byte(body.Config)) {
-		writeError(w, http.StatusBadRequest, "Invalid JSON in config")
 		return
 	}
 
@@ -2560,26 +2920,53 @@ func UpdateInstanceConfig(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	client, err := SSHMgr.EnsureConnectedWithIPCheck(r.Context(), inst.ID, orch, inst.AllowedSourceIPs)
+	client, err := agentshim.DefaultFactory().ForInstance(r.Context(), inst.ID)
 	if err != nil {
-		log.Printf("Failed to get SSH connection for instance %d: %v", inst.ID, err)
-		writeError(w, http.StatusBadGateway, fmt.Sprintf("SSH connection failed: %v", err))
+		writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to resolve agent client: %v", err))
 		return
 	}
 
-	if err := sshproxy.WriteFile(client, orchestrator.PathOpenClawConfig, []byte(body.Config)); err != nil {
+	// The config file's declared language (meta config_files) decides what
+	// can be validated server-side; config-set itself passes bytes through
+	// unchanged, so a YAML (Hermes) or plaintext file must not be JSON-checked.
+	var file *agentshim.ConfigFile
+	if caps, capErr := client.Capabilities(r.Context()); capErr == nil {
+		file = caps.FindConfigFile("")
+	}
+	language := ""
+	if file != nil {
+		language = file.Language
+	}
+	if language == "json" && !json.Valid([]byte(body.Config)) {
+		writeError(w, http.StatusBadRequest, "Invalid JSON in config")
+		return
+	}
+
+	if err := client.SetConfig(r.Context(), "", body.Config); err != nil {
+		var te *agentshim.TransportError
+		if errors.As(err, &te) {
+			log.Printf("Failed to get SSH connection for instance %d: %v", inst.ID, err)
+			writeError(w, http.StatusBadGateway, fmt.Sprintf("SSH connection failed: %v", te.Err))
+			return
+		}
 		writeError(w, http.StatusInternalServerError, fmt.Sprintf("Failed to write config: %v", err))
 		return
 	}
 
-	instanceConn := sshproxy.NewSSHInstance(client)
-	if _, stderr, code, err := instanceConn.ExecOpenclaw(r.Context(), "gateway", "stop", "--force"); err != nil || code != 0 {
-		log.Printf("Failed to restart gateway for instance %d: %v %s", inst.ID, err, stderr)
+	// Restart the agent when the config file declares it (best-effort,
+	// matching historical behavior).
+	restarted := false
+	if file != nil && file.RestartRequired {
+		if rerr := client.Restart(r.Context()); rerr != nil {
+			log.Printf("Failed to restart agent for instance %d: %v", inst.ID, rerr)
+		}
+		restarted = true
 	}
 
 	writeJSON(w, http.StatusOK, map[string]interface{}{
 		"config":    body.Config,
-		"restarted": true,
+		"restarted": restarted,
+		"language":  language,
 	})
 }
 
@@ -2626,6 +3013,7 @@ func CloneInstance(w http.ResponseWriter, r *http.Request) {
 	inst := database.Instance{
 		Name:            cloneName,
 		DisplayName:     cloneDisplayName,
+		AgentType:       src.AgentType,
 		Status:          "creating",
 		CPURequest:      src.CPURequest,
 		CPULimit:        src.CPULimit,
@@ -2639,6 +3027,8 @@ func CloneInstance(w http.ResponseWriter, r *http.Request) {
 		VNCResolution:   src.VNCResolution,
 		Timezone:        src.Timezone,
 		UserAgent:       src.UserAgent,
+		ProxyMode:       src.ProxyMode,
+		ProxyURL:        src.ProxyURL,
 		GatewayToken:    encGatewayToken,
 		ModelsConfig:    src.ModelsConfig,
 		DefaultModel:    src.DefaultModel,
@@ -2660,6 +3050,9 @@ func CloneInstance(w http.ResponseWriter, r *http.Request) {
 		ContextEngine:         src.ContextEngine,
 		ContextEngineSettings: src.ContextEngineSettings,
 		SessionResetSettings:  src.SessionResetSettings,
+		// The clone gets a copy of the browser profile, so it also gets the
+		// virtual authenticator and its passkeys (copied after Create).
+		VirtualAuthenticator: src.VirtualAuthenticator,
 		// Carry over placement/service config so the clone schedules and is
 		// reachable the same way the original is.
 		PodAnnotations:            src.PodAnnotations,
@@ -2682,10 +3075,8 @@ func CloneInstance(w http.ResponseWriter, r *http.Request) {
 		database.DB.Model(&inst).Update("browser_active", false)
 		inst.BrowserActive = false
 	}
-	// Same GORM default:true workaround for the browser-enabled gate.
-	if !src.BrowserEnabled {
-		database.DB.Model(&inst).Update("browser_enabled", false)
-		inst.BrowserEnabled = false
+	if err := database.CloneBrowserPasskeys(src.ID, inst.ID); err != nil {
+		log.Printf("clone: copy browser passkeys to %s: %v", utils.SanitizeForLog(inst.Name), err)
 	}
 
 	// Inherit shared folder memberships from the source so the clone mounts
@@ -2726,11 +3117,8 @@ func CloneInstance(w http.ResponseWriter, r *http.Request) {
 			effectiveTimezone := getEffectiveTimezone(inst)
 			effectiveUserAgent := getEffectiveUserAgent(inst)
 
-			envVars := map[string]string{}
-			if gatewayTokenPlain != "" {
-				envVars["OPENCLAW_GATEWAY_TOKEN"] = gatewayTokenPlain
-			}
-			envVars["CLAWORC_INSTANCE_ID"] = fmt.Sprintf("%d", inst.ID)
+			envVars := buildCreateParams(inst).EnvVars
+			applyReservedAgentEnv(envVars, inst, gatewayTokenPlain)
 
 			placement := instancePlacementParams(inst)
 
@@ -2790,12 +3178,11 @@ func CloneInstance(w http.ResponseWriter, r *http.Request) {
 			database.DB.First(&inst, inst.ID)
 			// Don't carry over gateway keys from source — the clone gets its own instance ID
 			models := resolveInstanceModels(inst)
-			sshClient, err := SSHMgr.WaitForSSH(ctx, inst.ID, 120*time.Second)
-			if err != nil {
+			if _, err := SSHMgr.WaitForSSH(ctx, inst.ID, 120*time.Second); err != nil {
 				log.Printf("Failed to get SSH connection for clone %d during configure: %v", inst.ID, err)
 				return
 			}
-			ConfigureInstance(ctx, orch, sshproxy.NewSSHInstance(sshClient), cloneName, models, nil, config.Cfg.LLMGatewayPort)
+			ConfigureInstance(ctx, orch, inst.ID, cloneName, models, nil, config.Cfg.InternalProxyPort)
 		})
 
 	writeJSON(w, http.StatusCreated, instanceToResponse(inst, "creating"))
@@ -2836,10 +3223,13 @@ func cloneOnCancel(instanceID uint, cloneName string) taskmanager.OnCancel {
 		if err := database.DeleteBrowserSession(instanceID); err != nil {
 			log.Printf("clone-cancel: delete browser session row for %d: %v", instanceID, err)
 		}
+		if err := database.DeleteBrowserPasskeysForInstance(instanceID); err != nil {
+			log.Printf("clone-cancel: delete browser passkeys for %d: %v", instanceID, err)
+		}
 		// Drop instance providers / gateway keys / instance row. Mirrors the
 		// teardown in DeleteInstance so a canceled clone leaves no rows behind.
 		database.DB.Where("instance_id = ?", instanceID).Delete(&database.LLMProvider{})
-		database.DB.Where("instance_id = ?", instanceID).Delete(&database.LLMGatewayKey{})
+		database.DB.Where("instance_id = ?", instanceID).Delete(&database.LLMProxyKey{})
 		// Detach the cancelled clone from any shared folders it inherited so
 		// no dangling reference is left behind after the row is deleted.
 		if folders, ferr := database.GetSharedFoldersForInstance(instanceID); ferr == nil {
@@ -2894,56 +3284,9 @@ func SetBrowserActive(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"browser_active": *body.BrowserActive})
 }
 
-// applyBrowserEnabledConfig sets browser.enabled in the agent's OpenClaw
-// config over an established SSH connection and restarts the gateway so it
-// takes effect. The agent image bakes browser.enabled=true with a remote CDP
-// profile; disabled instances get false pushed so OpenClaw stops dialing the
-// (gated) CDP tunnel and logging connection errors. Best-effort: failures are
-// logged, the control-plane gate is what actually prevents pod spawns.
-func applyBrowserEnabledConfig(ctx context.Context, agent sshproxy.Instance, name string, enabled bool) {
-	val := "false"
-	if enabled {
-		val = "true"
-	}
-	_, stderr, code, err := agent.ExecOpenclaw(ctx, "config", "set", "browser.enabled", val, "--json")
-	if err != nil {
-		log.Printf("Error setting browser.enabled=%s for %s: %v", val, utils.SanitizeForLog(name), err)
-		return
-	}
-	if code != 0 {
-		log.Printf("Failed to set browser.enabled=%s for %s: %s", val, utils.SanitizeForLog(name), utils.SanitizeForLog(stderr))
-		return
-	}
-	// Restart the gateway to pick up the change (s6 restarts it after stop).
-	if _, _, _, err := agent.ExecOpenclaw(ctx, "gateway", "stop", "--force"); err != nil {
-		log.Printf("Error restarting gateway for %s after browser.enabled change: %v", utils.SanitizeForLog(name), err)
-	}
-}
-
-// pushBrowserEnabledConfig is the async wrapper around
-// applyBrowserEnabledConfig for a possibly-not-running instance: it waits
-// briefly for SSH and gives up quietly if the agent is unreachable (a stopped
-// instance picks the setting up via the gate; the OpenClaw config is
-// reconciled the next time this toggle changes while it is running).
-func pushBrowserEnabledConfig(instanceID uint, name string, enabled bool) {
-	if SSHMgr == nil {
-		return
-	}
-	go func() {
-		ctx := context.Background()
-		sshClient, err := SSHMgr.WaitForSSH(ctx, instanceID, 30*time.Second)
-		if err != nil {
-			log.Printf("browser-enabled: no SSH connection for instance %d, skipping OpenClaw config push: %v", instanceID, err)
-			return
-		}
-		applyBrowserEnabledConfig(ctx, sshproxy.NewSSHInstance(sshClient), name, enabled)
-	}()
-}
-
-// SetBrowserEnabled flips the hard per-instance browser gate. Unlike
-// SetBrowserActive (pane visibility), disabling here also stops any running
-// browser pod and pushes browser.enabled=false into the agent's OpenClaw
-// config so nothing re-dials the CDP tunnel.
+// SetBrowserEnabled is retained only to give old clients an explicit error.
+// The upstream on-demand browser has no per-instance hard gate; claiming that
+// the toggle succeeded would mislead clients and corrupt migration markers.
 func SetBrowserEnabled(w http.ResponseWriter, r *http.Request) {
 	id, err := strconv.Atoi(chi.URLParam(r, "id"))
 	if err != nil {
@@ -2954,51 +3297,12 @@ func SetBrowserEnabled(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "Access denied")
 		return
 	}
-
-	var body struct {
-		BrowserEnabled *bool `json:"browser_enabled"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.BrowserEnabled == nil {
-		writeError(w, http.StatusBadRequest, "browser_enabled is required")
-		return
-	}
-
 	var inst database.Instance
 	if err := database.DB.First(&inst, uint(id)).Error; err != nil {
 		writeError(w, http.StatusNotFound, "Instance not found")
 		return
 	}
-	if database.IsLegacyEmbedded(inst.ContainerImage) {
-		writeError(w, http.StatusBadRequest, "browser_enabled does not apply to legacy embedded instances")
-		return
-	}
-
-	enabled := *body.BrowserEnabled
-	if err := database.DB.Model(&inst).Update("browser_enabled", enabled).Error; err != nil {
-		writeError(w, http.StatusInternalServerError, "Failed to update instance")
-		return
-	}
-
-	if !enabled {
-		// Tear down a running pod right away (mirrors BrowserStop): cancel any
-		// in-flight spawn first so it can't finish and resurrect the session.
-		cancelActiveBrowserSpawn(uint(id))
-		if BrowserStopper != nil {
-			if err := BrowserStopper.StopSession(r.Context(), uint(id)); err != nil {
-				log.Printf("browser-enabled: stop session for instance %d: %v", id, err)
-			} else {
-				_ = database.UpdateBrowserSessionStatus(uint(id), "stopped", "")
-			}
-		}
-		if OnBrowserStateChanged != nil {
-			OnBrowserStateChanged(uint(id))
-		}
-	}
-
-	// Reconcile the agent's OpenClaw config (async, best-effort).
-	pushBrowserEnabledConfig(uint(id), inst.Name, enabled)
-
-	writeJSON(w, http.StatusOK, map[string]bool{"browser_enabled": enabled})
+	writeError(w, http.StatusGone, "browser_enabled gate is no longer supported")
 }
 
 func ReorderInstances(w http.ResponseWriter, r *http.Request) {
@@ -3026,15 +3330,6 @@ func ReorderInstances(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// ConfigureInstance sets the model configuration and gateway providers on a running instance
-// via openclaw CLI over SSH through inst.
-//
-// gatewayProviders (optional) maps provider key → gateway auth key for configuring
-// models.providers in OpenClaw to route through the internal LLM gateway.
-// gatewayPort is the port the LLM gateway listens on (typically 40001).
-// openclawConfigBatchOperation is the supported config-set batch wire format.
-// OpenClaw validates every operation against the combined resulting config and
-// persists the whole batch in one atomic write.
 type openclawConfigBatchOperation struct {
 	Path  string      `json:"path"`
 	Value interface{} `json:"value"`
@@ -3083,7 +3378,26 @@ func buildOpenClawConfigBatch(models []string, providersJSON string, audioTransc
 	return string(batch), nil
 }
 
-func ConfigureInstance(ctx context.Context, ops orchestrator.ContainerOrchestrator, inst sshproxy.Instance, name string, models []string, gatewayProviders map[string]GatewayProvider, gatewayPort int) {
+func resolveGatewayProviders(inst database.Instance) map[string]LLMProxyProvider {
+	return resolveLLMProviders(inst)
+}
+
+// agentClientFor resolves the agent Client for an instance. A seam so tests
+// can substitute a fake client.
+var agentClientFor = func(ctx context.Context, instanceID uint) (agentshim.Client, error) {
+	return agentshim.DefaultFactory().ForInstance(ctx, instanceID)
+}
+
+// ConfigureInstance sets the model configuration and gateway providers on a
+// running instance. It builds the agent-agnostic LLM routing document and
+// hands it to the instance's agent Client (via the agentshim factory), which
+// applies it however the agent needs — the shim's `configure-llm` verb, or
+// the openclaw CLI for legacy pre-shim OpenClaw images.
+//
+// gatewayProviders (optional) maps provider key → gateway auth key for routing
+// the agent's LLM traffic through the internal proxy's LLM route.
+// gatewayPort is the port the internal proxy listens on (typically 40001).
+func ConfigureInstance(ctx context.Context, ops orchestrator.ContainerOrchestrator, instanceID uint, name string, models []string, gatewayProviders map[string]LLMProxyProvider, gatewayPort int) {
 	if len(models) == 0 && len(gatewayProviders) == 0 {
 		return
 	}
@@ -3093,46 +3407,19 @@ func ConfigureInstance(ctx context.Context, ops orchestrator.ContainerOrchestrat
 		return
 	}
 
-	providersJSON := ""
-	if len(gatewayProviders) > 0 && gatewayPort > 0 {
-		var err error
-		providersJSON, err = buildOpenClawProvidersJSON(models, gatewayProviders, gatewayPort)
-		if err != nil {
-			log.Printf("Error marshaling gateway providers for %s: %v", utils.SanitizeForLog(name), err)
-			return
-		}
-	}
-	batchJSON, err := buildOpenClawConfigBatch(models, providersJSON, audioTranscriptionEnabled())
+	routing := buildLLMRouting(models, gatewayProviders, gatewayPort)
+	client, err := agentClientFor(ctx, instanceID)
 	if err != nil {
-		log.Printf("Error building OpenClaw config batch for %s: %v", utils.SanitizeForLog(name), err)
+		log.Printf("Failed to resolve agent for %s: %v", utils.SanitizeForLog(name), err)
 		return
 	}
-	if batchJSON == "" {
-		return
+	// Ask for a dialect the agent actually speaks (meta llm.styles); a shim
+	// that only speaks e.g. the anthropic dialect rejects style "openai".
+	if caps, err := client.Capabilities(ctx); err == nil {
+		routing.Style = agentshim.PickLLMStyle(caps.LLMStyles)
 	}
-
-	// The provider declaration, default model, metadata map and allowlist form
-	// one transaction. Separate config writes can leave an intermediate config
-	// invalid under current OpenClaw validation and silently lose the primary
-	// model. --batch-json validates the completed config and writes it atomically.
-	stdout, stderr, code, err := inst.ExecOpenclaw(ctx, "config", "set", "--batch-json", batchJSON, "--replace")
-	if err != nil {
-		log.Printf("Error applying OpenClaw config batch for %s: %v", utils.SanitizeForLog(name), err)
-		return
-	}
-	if code != 0 {
-		log.Printf("Failed to apply OpenClaw config batch for %s: stdout=%q stderr=%q", utils.SanitizeForLog(name), utils.SanitizeForLog(stdout), utils.SanitizeForLog(stderr))
-		return
-	}
-
-	// Restart only after the complete desired state has been durably applied.
-	stdout, stderr, code, err = inst.ExecOpenclaw(ctx, "gateway", "stop", "--force")
-	if err != nil {
-		log.Printf("Error restarting gateway for %s: %v", utils.SanitizeForLog(name), err)
-		return
-	}
-	if code != 0 {
-		log.Printf("Failed to restart gateway for %s: stdout=%q stderr=%q", utils.SanitizeForLog(name), utils.SanitizeForLog(stdout), utils.SanitizeForLog(stderr))
+	if err := client.ConfigureLLM(ctx, routing); err != nil {
+		log.Printf("Failed to configure models/providers for %s: %v", utils.SanitizeForLog(name), err)
 		return
 	}
 	log.Printf("Models and providers configured for %s", utils.SanitizeForLog(name))

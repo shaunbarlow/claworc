@@ -10,9 +10,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gluk-w/claworc/control-plane/internal/agentshim/openclawnative"
 	"github.com/gluk-w/claworc/control-plane/internal/database"
 	"github.com/gluk-w/claworc/control-plane/internal/middleware"
-	"github.com/gluk-w/claworc/control-plane/internal/sshproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/utils"
 	"github.com/go-chi/chi/v5"
 )
@@ -415,7 +415,7 @@ func contextEnginePluginPresent(stdout, pluginID string) (present bool, version 
 // A confirmed-absent plugin is installed; a confirmed different version is
 // updated to the explicit approved spec. Returns true only when plugin bytes
 // changed, so the caller can restart the gateway to load them.
-func ensureContextEnginePluginInstalled(ctx context.Context, agent sshproxy.Instance, name, engine, version string) (changed bool) {
+func ensureContextEnginePluginInstalled(ctx context.Context, agent openclawnative.Instance, name, engine, version string) (changed bool) {
 	_, ok := contextEnginePluginSpecs[engine]
 	if !ok {
 		return false
@@ -466,7 +466,7 @@ func ensureContextEnginePluginInstalled(ctx context.Context, agent sshproxy.Inst
 // contextEngineConfigSet writes one config path on the agent and logs any
 // failure. Mirrors searchConfigSet, including the --json-only-for-real-JSON
 // caveat (a bare string with --json makes OpenClaw reject the whole write).
-func contextEngineConfigSet(ctx context.Context, agent sshproxy.Instance, name, what, path, value string, extraArgs ...string) bool {
+func contextEngineConfigSet(ctx context.Context, agent openclawnative.Instance, name, what, path, value string, extraArgs ...string) bool {
 	args := append([]string{"config", "set", path, value}, extraArgs...)
 	_, stderr, code, err := agent.ExecOpenclaw(ctx, args...)
 	if err != nil {
@@ -482,7 +482,7 @@ func contextEngineConfigSet(ctx context.Context, agent sshproxy.Instance, name, 
 
 // contextEngineConfigUnset clears one Claworc-owned config path on the
 // agent. Mirrors searchConfigUnset: an absent path counts as success.
-func contextEngineConfigUnset(ctx context.Context, agent sshproxy.Instance, name, path string) bool {
+func contextEngineConfigUnset(ctx context.Context, agent openclawnative.Instance, name, path string) bool {
 	_, stderr, code, err := agent.ExecOpenclaw(ctx, "config", "unset", path)
 	if err != nil {
 		log.Printf("context-engine-config: %s: unset %s: %v", name, path, err)
@@ -498,7 +498,7 @@ func contextEngineConfigUnset(ctx context.Context, agent sshproxy.Instance, name
 	return false
 }
 
-func applySessionResetConfig(ctx context.Context, agent sshproxy.Instance, name string, inst *database.Instance) {
+func applySessionResetConfig(ctx context.Context, agent openclawnative.Instance, name string, inst *database.Instance) {
 	globalResetRaw, _ := database.GetSetting("default_session_reset")
 	globalReset := loadSessionResetSettings(globalResetRaw)
 	if globalReset.Mode == "" && globalReset.IdleMinutes == nil {
@@ -532,7 +532,7 @@ func applySessionResetConfig(ctx context.Context, agent sshproxy.Instance, name 
 // always-restart pattern, which memory.* does not qualify for).
 //
 // Best-effort: failures are logged, same pattern as applySearchConfig.
-func applyContextEngineConfig(ctx context.Context, agent sshproxy.Instance, name string, inst *database.Instance) {
+func applyContextEngineConfig(ctx context.Context, agent openclawnative.Instance, name string, inst *database.Instance) {
 	name = utils.SanitizeForLog(name)
 	engine := effectiveContextEngine(inst)
 
@@ -630,7 +630,7 @@ func pushContextEngineConfig(instanceID uint, name string) {
 		if err := database.DB.First(&inst, instanceID).Error; err != nil {
 			return
 		}
-		applyContextEngineConfig(ctx, sshproxy.NewSSHInstance(sshClient), name, &inst)
+		applyContextEngineConfig(ctx, openclawnative.NewSSHInstance(sshClient), name, &inst)
 	}()
 }
 
@@ -661,7 +661,7 @@ type instanceContextEngineResponse struct {
 	DefaultEngine          string               `json:"default_engine"`
 	LosslessClaw           LosslessClawSettings `json:"lossless_claw"`           // per-instance override
 	EffectiveLosslessClaw  LosslessClawSettings `json:"effective_lossless_claw"` // global defaults + override
-	SessionReset           SessionResetSettings `json:"session_reset"`            // per-instance override
+	SessionReset           SessionResetSettings `json:"session_reset"`           // per-instance override
 	EffectiveSessionReset  SessionResetSettings `json:"effective_session_reset"` // global defaults + override
 	RestartsGatewayOnApply bool                 `json:"restarts_gateway_on_apply"`
 }

@@ -10,8 +10,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/gluk-w/claworc/control-plane/internal/agentshim/openclawnative"
 	"github.com/gluk-w/claworc/control-plane/internal/database"
-	"github.com/gluk-w/claworc/control-plane/internal/sshproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/utils"
 )
 
@@ -261,7 +261,7 @@ func renderInitialDiscordEnv(inst database.Instance) string {
 // clearing the path first only adds a write that OpenClaw's size-drop guard
 // rejects, and that strands the agent with no Discord config whenever it does
 // land and the follow-up set fails.
-func applyDiscordConfig(ctx context.Context, agent sshproxy.Instance, name, channelsJSON string) {
+func applyDiscordConfig(ctx context.Context, agent openclawnative.Instance, name, channelsJSON string) {
 	_, stderr, code, err := agent.ExecOpenclaw(ctx, "config", "set", "channels.discord", channelsJSON, "--replace", "--json")
 	if err != nil {
 		log.Printf("Error setting channels.discord for %s: %v", utils.SanitizeForLog(name), err)
@@ -291,7 +291,7 @@ func pushDiscordConfig(instanceID uint, name, channelsJSON string) {
 			log.Printf("discord-config: no SSH connection for instance %d, skipping OpenClaw config push: %v", instanceID, err)
 			return
 		}
-		applyDiscordConfig(ctx, sshproxy.NewSSHInstance(sshClient), name, channelsJSON)
+		applyDiscordConfig(ctx, openclawnative.NewSSHInstance(sshClient), name, channelsJSON)
 	}()
 }
 

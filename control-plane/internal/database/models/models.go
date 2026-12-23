@@ -28,6 +28,21 @@ func (i *Instance) BeforeCreate(_ *gorm.DB) error {
 	return nil
 }
 
+// AgentTypeOpenClaw is the agent type every pre-shim instance runs. It is
+// the implicit value of an empty Instance.AgentType (see EffectiveAgentType).
+const AgentTypeOpenClaw = "openclaw"
+
+// EffectiveAgentType returns the instance's agent type, treating the empty
+// string as "openclaw". Mirrors the IsLegacyEmbedded philosophy: rows that
+// pre-date the column store "" and must keep behaving exactly as before the
+// upgrade. All code MUST read this accessor, never the raw AgentType field.
+func (i *Instance) EffectiveAgentType() string {
+	if i.AgentType == "" {
+		return AgentTypeOpenClaw
+	}
+	return i.AgentType
+}
+
 // IsLegacyEmbedded reports whether the given container image refers to the
 // legacy combined agent+browser image. Legacy instances run Chromium and VNC
 // inside the same container as OpenClaw and use the agent's reverse VNC tunnel
@@ -60,32 +75,50 @@ type Instance struct {
 	// UUID is a stable, non-enumerable identifier used in webhook URLs and
 	// any other surface that should not leak the sequential ID. Auto-filled
 	// by BeforeCreate; backfilled for pre-existing rows by migration 00007.
-	UUID             string `gorm:"uniqueIndex" json:"uuid"`
-	Name             string `gorm:"uniqueIndex;not null" json:"name"`
-	DisplayName      string `gorm:"not null" json:"display_name"`
-	Status           string `gorm:"not null;default:creating" json:"status"`
-	CPURequest       string `gorm:"default:500m" json:"cpu_request"`
-	CPULimit         string `gorm:"default:2000m" json:"cpu_limit"`
-	MemoryRequest    string `gorm:"default:1Gi" json:"memory_request"`
-	MemoryLimit      string `gorm:"default:4Gi" json:"memory_limit"`
-	StorageHomebrew  string `gorm:"default:10Gi" json:"storage_homebrew"`
-	StorageHome      string `gorm:"default:10Gi" json:"storage_home"`
-	BraveAPIKey      string `json:"-"`
-	ContainerImage   string `json:"container_image"`
-	VNCResolution    string `json:"vnc_resolution"`
-	GatewayToken     string `json:"-"`
-	ModelsConfig     string `gorm:"type:text;default:'{}'" json:"-"` // JSON: {"disabled":["model"],"extra":["model"]}
-	DefaultModel     string `gorm:"default:''" json:"-"`
-	LogPaths         string `gorm:"type:text;default:''" json:"log_paths"`          // JSON: {"openclaw":"/custom/path.log",...}
-	AllowedSourceIPs string `gorm:"type:text;default:''" json:"allowed_source_ips"` // Comma-separated IPs/CIDRs for SSH connection restrictions
-	EnabledProviders string `gorm:"type:text;default:'[]'" json:"-"`                // JSON array of LLMProvider IDs enabled for this instance
-	Timezone         string `gorm:"default:''" json:"timezone"`
-	UserAgent        string `gorm:"default:''" json:"user_agent"`
-	EnvVars          string `gorm:"type:text;default:'{}'" json:"-"`               // JSON map KEY -> fernet-encrypted value
-	PodAnnotations   string `gorm:"type:text;default:'{}'" json:"pod_annotations"` // JSON map[string]string
-	NodeSelector     string `gorm:"type:text;default:'{}'" json:"node_selector"`   // JSON map[string]string
-	Tolerations      string `gorm:"type:text;default:'[]'" json:"tolerations"`     // JSON []Toleration
-	Affinity         string `gorm:"type:text;default:''"   json:"affinity"`        // JSON corev1.Affinity or ""
+	UUID        string `gorm:"uniqueIndex" json:"uuid"`
+	Name        string `gorm:"uniqueIndex;not null" json:"name"`
+	DisplayName string `gorm:"not null" json:"display_name"`
+	// AgentType identifies which agent implementation the instance's image
+	// runs ("openclaw", "hermes", "nanoclaw", "custom" — see
+	// agentshim.Types()). Empty means "openclaw" (pre-shim rows); always read
+	// via EffectiveAgentType(), never the raw field. Backfilled to "openclaw"
+	// for pre-existing rows by migration 00013.
+	AgentType       string `gorm:"default:''" json:"agent_type"`
+	Status          string `gorm:"not null;default:creating" json:"status"`
+	CPURequest      string `gorm:"default:500m" json:"cpu_request"`
+	CPULimit        string `gorm:"default:2000m" json:"cpu_limit"`
+	MemoryRequest   string `gorm:"default:1Gi" json:"memory_request"`
+	MemoryLimit     string `gorm:"default:4Gi" json:"memory_limit"`
+	StorageHomebrew string `gorm:"default:10Gi" json:"storage_homebrew"`
+	StorageHome     string `gorm:"default:10Gi" json:"storage_home"`
+	BraveAPIKey     string `json:"-"`
+	ContainerImage  string `json:"container_image"`
+	VNCResolution   string `json:"vnc_resolution"`
+	GatewayToken    string `json:"-"`
+	// ConnectionSecret authenticates this instance to the internal proxy's
+	// /connections/ Composio broker. Fernet-encrypted at rest; lazily generated
+	// and re-ensured on every (re)create so the CLAWORC_CONNECTION_SECRET env var
+	// is always present. ConnectionSecretHash is a SHA-256 of the plaintext, kept
+	// indexed so the proxy can resolve the instance without decrypting every row.
+	ConnectionSecret     string `json:"-"`
+	ConnectionSecretHash string `gorm:"index" json:"-"`
+	ModelsConfig         string `gorm:"type:text;default:'{}'" json:"-"` // JSON: {"disabled":["model"],"extra":["model"]}
+	DefaultModel         string `gorm:"default:''" json:"-"`
+	LogPaths             string `gorm:"type:text;default:''" json:"log_paths"`          // JSON: {"openclaw":"/custom/path.log",...}
+	AllowedSourceIPs     string `gorm:"type:text;default:''" json:"allowed_source_ips"` // Comma-separated IPs/CIDRs for SSH connection restrictions
+	EnabledProviders     string `gorm:"type:text;default:'[]'" json:"-"`                // JSON array of LLMProvider IDs enabled for this instance
+	Timezone             string `gorm:"default:''" json:"timezone"`
+	UserAgent            string `gorm:"default:''" json:"user_agent"`
+	EnvVars              string `gorm:"type:text;default:'{}'" json:"-"`               // JSON map KEY -> fernet-encrypted value
+	PodAnnotations       string `gorm:"type:text;default:'{}'" json:"pod_annotations"` // JSON map[string]string
+	NodeSelector         string `gorm:"type:text;default:'{}'" json:"node_selector"`   // JSON map[string]string
+	Tolerations          string `gorm:"type:text;default:'[]'" json:"tolerations"`     // JSON []Toleration
+	Affinity             string `gorm:"type:text;default:''"   json:"affinity"`        // JSON corev1.Affinity or ""
+	// Outbound proxy (see internal/outboundproxy, docs/proxy.md). ProxyMode is
+	// "inherit" (global default_proxy_url), "custom" (ProxyURL) or "off".
+	// ProxyURL is a Fernet-encrypted scheme://user:pass@host:port.
+	ProxyMode string `gorm:"default:''" json:"-"`
+	ProxyURL  string `gorm:"default:''" json:"-"`
 	// ServiceAccountAnnotations are applied to the per-instance ServiceAccount
 	// claworc creates and mounts into the pod (e.g. for external secret-store
 	// auth methods keyed off SA identity). The SA name itself is derived from
@@ -104,16 +137,16 @@ type Instance struct {
 	BrowserImage       string `gorm:"default:''" json:"browser_image"`    // e.g. claworc/chromium-browser:latest
 	BrowserIdleMinutes *int   `json:"browser_idle_minutes,omitempty"`     // overrides default_browser_idle_minutes
 	BrowserStorage     string `gorm:"default:''" json:"browser_storage"`  // PVC size, e.g. "10Gi"
+	// VirtualAuthenticator selects the simulated WebAuthn device(s) installed
+	// into the on-demand browser via CDP: "" (off), "platform" (built-in
+	// fingerprint reader), "security_key" (USB key) or "both". See
+	// internal/browserauthn and docs/virtual-authenticator.md.
+	VirtualAuthenticator string `gorm:"default:''" json:"virtual_authenticator"`
 	// BrowserActive toggles whether the browser pane is shown next to the chat
 	// on this instance's page. Toggling it off also stops the browser pod.
 	BrowserActive bool `gorm:"not null;default:true" json:"browser_active"`
-	// BrowserEnabled is the hard per-instance gate for the on-demand browser.
-	// When false the control plane refuses to spawn a browser pod for this
-	// instance (CDP dials, VNC tab, and explicit start all short-circuit) and
-	// the agent's OpenClaw config is pushed browser.enabled=false. Unlike
-	// BrowserActive — which is pane visibility and leaves lazy re-spawn
-	// possible — this forbids the pod entirely so no-browser agents consume
-	// no browser resources. Ignored for legacy embedded instances.
+	// BrowserEnabled is a historical fork migration marker, not a browser gate.
+	// False is retained until remote OpenClaw configuration is reconciled.
 	BrowserEnabled bool `gorm:"not null;default:true" json:"browser_enabled"`
 	// MemorySettings is a JSON MemorySettings override object (builtin
 	// OpenClaw memory engine: embedding provider, search knobs, citations,
@@ -324,7 +357,7 @@ type ProviderModelCost struct {
 // LLMProvider stores admin-defined LLM provider configuration. Each provider
 // represents an upstream LLM service (e.g. Anthropic, OpenAI, a self-hosted
 // Ollama instance) accessed via an OpenAI-compatible base URL through the
-// internal LLM gateway.
+// internal proxy's LLM route.
 //
 // Global providers (InstanceID == nil) are shared across all instances.
 // Instance-specific providers (InstanceID != nil) belong to a single instance.
@@ -369,13 +402,14 @@ func ParseProviderModels(raw string) []ProviderModel {
 	return models
 }
 
-// LLMGatewayKey is a per-instance per-provider auth key issued to OpenClaw instances.
-// OpenClaw uses this as the gateway auth token when calling the internal LLM gateway.
-type LLMGatewayKey struct {
+// LLMProxyKey is a per-instance per-provider virtual key issued to OpenClaw
+// instances. OpenClaw presents it as the auth token when calling the internal
+// proxy's LLM route ("/"); the proxy resolves it to the real provider credential.
+type LLMProxyKey struct {
 	ID         uint        `gorm:"primaryKey;autoIncrement"`
-	InstanceID uint        `gorm:"not null;uniqueIndex:idx_lgk_inst_prov"`
-	ProviderID uint        `gorm:"not null;uniqueIndex:idx_lgk_inst_prov"` // FK → LLMProvider.ID
-	GatewayKey string      `gorm:"not null;uniqueIndex"`                   // "claworc-vk-<random>"
+	InstanceID uint        `gorm:"not null;uniqueIndex:idx_lpk_inst_prov"`
+	ProviderID uint        `gorm:"not null;uniqueIndex:idx_lpk_inst_prov"` // FK → LLMProvider.ID
+	VirtualKey string      `gorm:"not null;uniqueIndex"`                   // "claworc-vk-<random>"
 	Provider   LLMProvider `gorm:"foreignKey:ProviderID"`
 }
 
@@ -393,6 +427,32 @@ type LLMRequestLog struct {
 	LatencyMs         int64     `gorm:"not null"`
 	ErrorMessage      string    `gorm:"type:text"`
 	RequestedAt       time.Time `gorm:"not null;index"`
+}
+
+// ComposioConnection is a third-party OAuth connection (Gmail, Google Analytics,
+// …) linked to an instance via Composio. Credentials never touch the control
+// plane — Composio holds the OAuth tokens, keyed by the per-instance user_id.
+// The fields below are opaque Composio identifiers, not secrets.
+type ComposioConnection struct {
+	ID                         uint      `gorm:"primaryKey;autoIncrement" json:"id"`
+	InstanceID                 uint      `gorm:"not null;index" json:"instance_id"`
+	ToolkitSlug                string    `gorm:"not null" json:"toolkit_slug"`
+	Name                       string    `gorm:"not null" json:"name"`
+	ComposioConnectedAccountID string    `gorm:"index" json:"-"`
+	AuthConfigID               string    `json:"-"`
+	Status                     string    `gorm:"not null;default:INITIATED" json:"status"` // INITIATED|ACTIVE|FAILED|EXPIRED
+	AccountLabel               string    `gorm:"default:''" json:"account_label"`
+	CreatedAt                  time.Time `gorm:"autoCreateTime" json:"created_at"`
+	UpdatedAt                  time.Time `gorm:"autoUpdateTime" json:"updated_at"`
+}
+
+// ComposioAuthConfig caches the Composio-managed auth_config id created per
+// toolkit, so we reuse one auth config across all instances/connections of that
+// toolkit instead of creating a new one each time.
+type ComposioAuthConfig struct {
+	ToolkitSlug  string    `gorm:"primaryKey" json:"toolkit_slug"`
+	AuthConfigID string    `gorm:"not null" json:"-"`
+	CreatedAt    time.Time `gorm:"autoCreateTime" json:"created_at"`
 }
 
 type Setting struct {
@@ -615,6 +675,30 @@ type WebAuthnCredential struct {
 	SignCount       uint32    `gorm:"default:0" json:"-"`
 	AAGUID          []byte    `json:"-"`
 	CreatedAt       time.Time `gorm:"autoCreateTime" json:"created_at"`
+}
+
+// BrowserPasskey is a WebAuthn credential created by the virtual
+// authenticator in an instance's on-demand browser. The control plane is the
+// source of truth: credentials are mirrored here as they are created/used and
+// re-injected into every new browser session, so they survive pod restarts.
+// PrivateKey and LargeBlob are Fernet-encrypted and never returned by the API.
+type BrowserPasskey struct {
+	ID                uint       `gorm:"primaryKey;autoIncrement" json:"id"`
+	InstanceID        uint       `gorm:"not null;uniqueIndex:idx_browser_passkey_cred" json:"instance_id"`
+	Authenticator     string     `gorm:"not null;default:platform" json:"authenticator"`                   // "platform" | "security_key"
+	CredentialID      string     `gorm:"not null;size:1024;uniqueIndex:idx_browser_passkey_cred" json:"-"` // base64 (CDP encoding)
+	RpID              string     `gorm:"not null;default:''" json:"rp_id"`
+	UserHandle        string     `gorm:"default:''" json:"-"` // base64
+	UserName          string     `gorm:"default:''" json:"user_name"`
+	UserDisplayName   string     `gorm:"default:''" json:"user_display_name"`
+	IsResident        bool       `gorm:"not null;default:false" json:"is_resident"`
+	PrivateKey        string     `gorm:"type:text;not null" json:"-"` // Fernet(base64 PKCS#8)
+	SignCount         uint32     `gorm:"not null;default:0" json:"sign_count"`
+	BackupEligibility bool       `gorm:"not null;default:false" json:"-"`
+	BackupState       bool       `gorm:"not null;default:false" json:"-"`
+	LargeBlob         string     `gorm:"type:text;default:''" json:"-"` // Fernet(base64)
+	CreatedAt         time.Time  `gorm:"autoCreateTime" json:"created_at"`
+	LastUsedAt        *time.Time `json:"last_used_at,omitempty"`
 }
 
 // UserSSHKey is a public key a user authenticates with against the inbound

@@ -18,12 +18,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/gluk-w/claworc/control-plane/internal/agentshim/openclawnative"
 	"github.com/gluk-w/claworc/control-plane/internal/auth"
 	"github.com/gluk-w/claworc/control-plane/internal/browserprov"
 	"github.com/gluk-w/claworc/control-plane/internal/config"
 	"github.com/gluk-w/claworc/control-plane/internal/database"
 	"github.com/gluk-w/claworc/control-plane/internal/handlers"
-	"github.com/gluk-w/claworc/control-plane/internal/llmgateway"
+	"github.com/gluk-w/claworc/control-plane/internal/internalproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/middleware"
 	"github.com/gluk-w/claworc/control-plane/internal/orchestrator"
 	"github.com/gluk-w/claworc/control-plane/internal/sshaudit"
@@ -35,8 +36,8 @@ import (
 )
 
 var (
-	sessionURL         string // base URL shared by all tests
-	sessionGatewayPort int
+	sessionURL               string // base URL shared by all tests
+	sessionInternalProxyPort int
 )
 
 // launchEmbeddedServer spins up the full Claworc server in-process using httptest.NewServer.
@@ -86,11 +87,12 @@ func launchEmbeddedServer() (string, context.CancelFunc, func()) {
 		log.Fatalf("create admin user: %v", err)
 	}
 
-	// If CLAWORC_LLM_GATEWAY_PORT is explicitly set (e.g. 40001 from Makefile), use it as-is.
+	// If the internal proxy port is explicitly set (e.g. 40001 from Makefile), use it as-is.
 	// Otherwise pick a random free port so tests don't conflict with the local dev server.
+	// CLAWORC_LLM_GATEWAY_PORT is the deprecated alias, still honored via config fallback.
 	var gatewayPort int
-	if os.Getenv("CLAWORC_LLM_GATEWAY_PORT") != "" {
-		gatewayPort = config.Cfg.LLMGatewayPort
+	if os.Getenv("CLAWORC_INTERNAL_PROXY_PORT") != "" || os.Getenv("CLAWORC_LLM_GATEWAY_PORT") != "" {
+		gatewayPort = config.Cfg.InternalProxyPort
 	} else {
 		ln, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
@@ -98,7 +100,7 @@ func launchEmbeddedServer() (string, context.CancelFunc, func()) {
 		}
 		gatewayPort = ln.Addr().(*net.TCPAddr).Port
 		ln.Close()
-		config.Cfg.LLMGatewayPort = gatewayPort
+		config.Cfg.InternalProxyPort = gatewayPort
 	}
 
 	sshSigner, sshPublicKey, err := sshproxy.EnsureKeyPair(dataDir)
@@ -144,10 +146,10 @@ func launchEmbeddedServer() (string, context.CancelFunc, func()) {
 		log.Fatalf("orchestrator init: %v", err)
 	}
 
-	if err := llmgateway.Start(ctx, "127.0.0.1", gatewayPort); err != nil {
-		log.Fatalf("LLM gateway start: %v", err)
+	if err := internalproxy.Start(ctx, "127.0.0.1", gatewayPort); err != nil {
+		log.Fatalf("internal proxy start: %v", err)
 	}
-	tunnelMgr.SetLLMGatewayAddr(fmt.Sprintf("127.0.0.1:%d", gatewayPort))
+	tunnelMgr.SetInternalProxyAddr(fmt.Sprintf("127.0.0.1:%d", gatewayPort))
 
 	if orch := orchestrator.Get(); orch != nil {
 		sshMgr.SetOrchestrator(orch)
@@ -180,18 +182,6 @@ func launchEmbeddedServer() (string, context.CancelFunc, func()) {
 			}, true
 		})
 	}
-
-	orchestrator.SetInstanceFactory(func(fctx context.Context, name string) (sshproxy.Instance, error) {
-		var inst database.Instance
-		if err := database.DB.Where("name = ?", name).First(&inst).Error; err != nil {
-			return nil, fmt.Errorf("instance not found: %s", name)
-		}
-		client, err := sshMgr.WaitForSSH(fctx, inst.ID, 120*time.Second)
-		if err != nil {
-			return nil, err
-		}
-		return sshproxy.NewSSHInstance(client), nil
-	})
 
 	if orch := orchestrator.Get(); orch != nil {
 		tunnelMgr.StartBackgroundManager(ctx, func(bctx context.Context) ([]uint, error) {
@@ -312,7 +302,7 @@ func launchEmbeddedServer() (string, context.CancelFunc, func()) {
 func TestMain(m *testing.M) {
 	url, cancel, cleanup := launchEmbeddedServer()
 	sessionURL = url
-	sessionGatewayPort = config.Cfg.LLMGatewayPort
+	sessionInternalProxyPort = config.Cfg.InternalProxyPort
 	code := m.Run()
 	cancel()
 	cleanup()
@@ -330,10 +320,7 @@ func TestIntegration_InstanceLifecycle_ConfiguresOpenclaw(t *testing.T) {
 		"name":     "Test OpenAI",
 		"base_url": "https://api.openai.com/v1",
 		"api_type": "openai-completions",
-		"models": []map[string]string{{
-			"id":   "test-model",
-			"name": "Test Model",
-		}},
+		"models":   []map[string]interface{}{{"id": "test-model", "name": "Test Model"}},
 	})
 	resp, err := client.Post(baseURL+"/api/v1/llm/providers", "application/json", bytes.NewReader(provBody))
 	if err != nil {
@@ -368,6 +355,8 @@ func TestIntegration_InstanceLifecycle_ConfiguresOpenclaw(t *testing.T) {
 	instBody, _ := json.Marshal(map[string]interface{}{
 		"display_name":      displayName,
 		"team_id":           1,
+		// Model refs must be "<provider>/<model>": current OpenClaw rejects bare
+		// ids in agents.defaults.model and silently leaves the field unset.
 		"models":            map[string]interface{}{"extra": []string{"test-openai/test-model"}},
 		"enabled_providers": []uint{provID},
 	})
@@ -461,11 +450,14 @@ func TestIntegration_InstanceLifecycle_ConfiguresOpenclaw(t *testing.T) {
 		} `json:"agents"`
 	}
 
+	// The container's startup script seeds providers from env vars, so wait for
+	// the primary model too: that is only guaranteed once ConfigureInstance has
+	// run over SSH, which is the behaviour under test.
 	var finalCfg openClawConfig
-	deadline = time.Now().Add(90 * time.Second)
+	deadline = time.Now().Add(150 * time.Second)
 	configured := false
 	for time.Now().Before(deadline) {
-		out, err := exec.Command("docker", "exec", instName, "cat", orchestrator.PathOpenClawConfig).Output()
+		out, err := exec.Command("docker", "exec", instName, "cat", openclawnative.ConfigPath).Output()
 		if err != nil {
 			t.Logf("docker exec cat openclaw.json: %v — retrying", err)
 			time.Sleep(3 * time.Second)
@@ -479,17 +471,17 @@ func TestIntegration_InstanceLifecycle_ConfiguresOpenclaw(t *testing.T) {
 			continue
 		}
 
-		if len(cfg.Models.Providers) > 0 {
+		finalCfg = cfg
+		if len(cfg.Models.Providers) > 0 && cfg.Agents.Defaults.Model.Primary != "" {
 			t.Logf("models.providers configured with %d provider(s)", len(cfg.Models.Providers))
-			finalCfg = cfg
 			configured = true
 			break
 		}
-		t.Log("models.providers not yet set — retrying")
+		t.Log("models.providers or agents.defaults.model.primary not yet set — retrying")
 		time.Sleep(3 * time.Second)
 	}
-	if !configured {
-		t.Fatal("models.providers was not configured within 90s — ConfigureInstance may not have run")
+	if !configured && len(finalCfg.Models.Providers) == 0 {
+		t.Fatal("models.providers was not configured within 150s — ConfigureInstance may not have run")
 	}
 
 	// --- Step 5: Assertions ---
@@ -499,7 +491,7 @@ func TestIntegration_InstanceLifecycle_ConfiguresOpenclaw(t *testing.T) {
 	if !ok {
 		t.Errorf("models.providers[\"test-openai\"] not found; got keys: %v", providerKeys(finalCfg.Models.Providers))
 	} else {
-		expectedBaseURL := fmt.Sprintf("http://127.0.0.1:%d", sessionGatewayPort)
+		expectedBaseURL := fmt.Sprintf("http://127.0.0.1:%d", sessionInternalProxyPort)
 		if prov.BaseURL != expectedBaseURL {
 			t.Errorf("models.providers[test-openai].baseUrl = %q, want %q", prov.BaseURL, expectedBaseURL)
 		} else {
@@ -507,12 +499,16 @@ func TestIntegration_InstanceLifecycle_ConfiguresOpenclaw(t *testing.T) {
 		}
 	}
 
-	// OpenClaw model routes are provider-qualified, so they can be validated
-	// against the provider declaration before becoming the agent default.
-	// Assert agents.defaults.model.primary == "test-openai/test-model".
+	// Assert agents.defaults.model.primary == "test-openai/test-model"
+	const wantPrimary = "test-openai/test-model"
 	primary := finalCfg.Agents.Defaults.Model.Primary
-	if primary != "test-openai/test-model" {
-		t.Errorf("agents.defaults.model.primary = %q, want %q", primary, "test-openai/test-model")
+	if primary != wantPrimary {
+		t.Errorf("agents.defaults.model.primary = %q, want %q", primary, wantPrimary)
+		// The startup script's `openclaw config set` errors only reach the
+		// container's stdout, so surface them to make the rejection visible.
+		if logs, err := exec.Command("docker", "logs", "--tail", "100", instName).CombinedOutput(); err == nil {
+			t.Logf("container logs:\n%s", logs)
+		}
 	} else {
 		t.Logf("agents.defaults.model.primary = %q ✓", primary)
 	}

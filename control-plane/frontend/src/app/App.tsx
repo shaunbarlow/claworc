@@ -14,10 +14,10 @@ import UsagePage from "./pages/UsagePage";
 import AccountPage from "./pages/AccountPage";
 import VncPopupPage from "./pages/VncPopupPage";
 import ChatPopupPage from "./pages/ChatPopupPage";
+import ConnectionCallbackPage from "./pages/ConnectionCallbackPage";
 import SkillsPage from "./pages/SkillsPage";
 import BackupsPage from "./pages/BackupsPage";
 import SharedFoldersPage from "./pages/SharedFoldersPage";
-import KanbanPage from "./pages/KanbanPage";
 import { useAuth } from "@common/contexts/AuthContext";
 import { checkSetupRequired } from "@common/api/auth";
 
@@ -78,6 +78,7 @@ export default function App() {
   return (
     <Routes>
       <Route path="/login" element={<LoginRoute />} />
+      <Route path="/connections/callback" element={<ConnectionCallbackPage />} />
       <Route
         path="/instances/:id/vnc"
         element={
@@ -112,7 +113,6 @@ export default function App() {
         />
         <Route path="/instances/:id" element={<AgentDetailPage />} />
         <Route path="/shared-folders" element={<SharedFoldersPage />} />
-        <Route path="/kanban" element={<KanbanPage />} />
         <Route path="/profile" element={<AccountPage />} />
         <Route
           path="/settings"

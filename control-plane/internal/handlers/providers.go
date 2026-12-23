@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"sort"
 	"strconv"
@@ -20,10 +21,9 @@ import (
 	"github.com/gluk-w/claworc/control-plane/internal/analytics"
 	"github.com/gluk-w/claworc/control-plane/internal/config"
 	"github.com/gluk-w/claworc/control-plane/internal/database"
-	"github.com/gluk-w/claworc/control-plane/internal/llmgateway"
+	"github.com/gluk-w/claworc/control-plane/internal/internalproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/middleware"
 	"github.com/gluk-w/claworc/control-plane/internal/orchestrator"
-	"github.com/gluk-w/claworc/control-plane/internal/sshproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/utils"
 	"github.com/go-chi/chi/v5"
 )
@@ -48,6 +48,9 @@ var (
 	// protection that rejects connections to private/loopback addresses.
 	providerProbeClient = &http.Client{
 		Timeout: 10 * time.Second,
+		// Vendor-specific key headers are not stripped by net/http on redirects.
+		// Refuse all redirects, including same-origin and HTTPS downgrades.
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		Transport: &http.Transport{
 			DialContext: ssrfSafeDialContext,
 		},
@@ -73,27 +76,95 @@ func newCatalogHTTPClient() *http.Client {
 	}
 }
 
-// ssrfSafeDialContext resolves the target host and rejects connections to
-// private, loopback, and link-local IP addresses to prevent SSRF attacks.
+// ssrfSafeDialContext resolves the target host and only permits public addresses.
 func ssrfSafeDialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	dialer := &net.Dialer{Timeout: 10 * time.Second}
+	return dialValidatedIPs(ctx, network, addr, net.DefaultResolver.LookupIPAddr, dialer.DialContext)
+}
+
+// Conservatively reject special-purpose IPv4 blocks, including the few public
+// exceptions within them. IPv6 is restricted to global unicast allocation,
+// excluding special-purpose, documentation and transition ranges. This keeps
+// ordinary public providers usable without an unsafe per-provider bypass.
+var providerDeniedPrefixes = func() []netip.Prefix {
+	blocks := []string{
+		"0.0.0.0/8", "10.0.0.0/8", "100.64.0.0/10", "127.0.0.0/8",
+		"169.254.0.0/16", "172.16.0.0/12", "192.0.0.0/24", "192.0.2.0/24",
+		"192.88.99.0/24", "192.168.0.0/16", "198.18.0.0/15", "198.51.100.0/24",
+		"203.0.113.0/24", "224.0.0.0/4", "240.0.0.0/4",
+		"2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20",
+	}
+	result := make([]netip.Prefix, 0, len(blocks))
+	for _, block := range blocks {
+		result = append(result, netip.MustParsePrefix(block))
+	}
+	return result
+}()
+
+var providerIPv6GlobalUnicast = netip.MustParsePrefix("2000::/3")
+
+func providerIPAllowed(ip net.IPAddr) bool {
+	addr, ok := netip.AddrFromSlice(ip.IP)
+	if !ok || ip.Zone != "" {
+		return false
+	}
+	// Mapped addresses must be subject to exactly the same policy as IPv4.
+	addr = addr.Unmap()
+	if addr.Is6() && !providerIPv6GlobalUnicast.Contains(addr) {
+		return false
+	}
+	for _, prefix := range providerDeniedPrefixes {
+		if prefix.Contains(addr) {
+			return false
+		}
+	}
+	return true
+}
+
+// dialValidatedIPs validates the complete DNS response before dialing any of its
+// addresses. Never dial the original hostname: doing so would perform a second
+// lookup and allow DNS rebinding between validation and connection.
+func dialValidatedIPs(ctx context.Context, network, addr string,
+	lookup func(context.Context, string) ([]net.IPAddr, error),
+	dial func(context.Context, string, string) (net.Conn, error),
+) (net.Conn, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return nil, fmt.Errorf("invalid address: %w", err)
 	}
 
-	ips, err := net.DefaultResolver.LookupIPAddr(ctx, host)
+	ips, err := lookup(ctx, host)
 	if err != nil {
 		return nil, fmt.Errorf("DNS lookup failed: %w", err)
 	}
-
+	if len(ips) == 0 {
+		return nil, fmt.Errorf("DNS lookup returned no addresses")
+	}
 	for _, ip := range ips {
-		if ip.IP.IsLoopback() || ip.IP.IsPrivate() || ip.IP.IsLinkLocalUnicast() || ip.IP.IsLinkLocalMulticast() || ip.IP.IsUnspecified() {
+		if !providerIPAllowed(ip) {
 			return nil, fmt.Errorf("connections to private/internal networks are not allowed")
 		}
 	}
 
-	dialer := &net.Dialer{Timeout: 10 * time.Second}
-	return dialer.DialContext(ctx, network, net.JoinHostPort(host, port))
+	var lastErr error
+	for i, ip := range ips {
+		attemptCtx := ctx
+		cancel := func() {}
+		if i < len(ips)-1 {
+			// Leave time for fallback if an otherwise valid address stalls.
+			attemptCtx, cancel = context.WithTimeout(ctx, time.Second)
+		}
+		conn, err := dial(attemptCtx, network, net.JoinHostPort(ip.String(), port))
+		cancel()
+		if err == nil {
+			return conn, nil
+		}
+		lastErr = err
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+	}
+	return nil, lastErr
 }
 
 func proxyCatalog(w http.ResponseWriter, path string) {
@@ -249,157 +320,157 @@ type catalogRootEntry struct {
 // from anymore.
 var hardcodedCatalogOverrides = func() map[string]catalogRootEntry {
 	overrides := map[string]catalogRootEntry{
-	"anthropic": {
-		Name:      "anthropic",
-		Label:     "Anthropic",
-		IconKey:   "anthropic",
-		APIFormat: "anthropic-messages",
-		BaseURL:   "https://api.anthropic.com/",
-		Models: []catalogRootModel{
-			{
-				ModelID: "claude-fable-5-1", ModelName: "Claude Fable 5.1",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 10, OutputCost: 50, CachedReadCost: 0.25, CachedWriteCost: 12.5,
-				Tag: "flagship", Description: "For demanding reasoning and long-horizon agentic work",
-			},
-			{
-				ModelID: "claude-opus-5-5", ModelName: "Claude Opus 5.5",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 4, OutputCost: 20, CachedReadCost: 0.2, CachedWriteCost: 5,
-				Tag: "flagship", Description: "For long-running agentic coding and knowledge work",
-			},
-			{
-				ModelID: "claude-sonnet-5-5", ModelName: "Claude Sonnet 5.5",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 2, OutputCost: 10, CachedReadCost: 0.1, CachedWriteCost: 2.5,
-				Tag: "balanced", Description: "The best combination of speed and intelligence",
-			},
-			{
-				ModelID: "claude-haiku-5-5", ModelName: "Claude Haiku 5.5",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 0.1, OutputCost: 0.5, CachedReadCost: 0.01, CachedWriteCost: 0.125,
-				Tag: "speed", Description: "For high-volume, latency-sensitive tasks",
-			},
-			{
-				ModelID: "claude-opus-5", ModelName: "Claude Opus 5",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 5, OutputCost: 25, CachedReadCost: 0.5, CachedWriteCost: 6.25,
-				Tag: "flagship", Description: "For complex agentic coding and enterprise work",
-			},
-			{
-				ModelID: "claude-sonnet-5", ModelName: "Claude Sonnet 5",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 2, OutputCost: 10, CachedReadCost: 0.2, CachedWriteCost: 2.5,
-				Tag: "balanced", Description: "The best combination of speed and intelligence",
-			},
-			{
-				ModelID: "claude-haiku-4-5", ModelName: "Claude Haiku 4.5",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(200000), MaxTokens: catalogIntPtr(64000),
-				InputCost: 1, OutputCost: 5, CachedReadCost: 0.1, CachedWriteCost: 1.25,
-				Tag: "speed", Description: "The fastest model with near-frontier intelligence",
-			},
-			{
-				ModelID: "claude-opus-4-8", ModelName: "Claude Opus 4.8",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 5, OutputCost: 25, CachedReadCost: 0.5, CachedWriteCost: 6.25,
-				Tag: "legacy", Description: "Previous-generation Opus, kept for compatibility",
-			},
-			{
-				ModelID: "claude-opus-4-7", ModelName: "Claude Opus 4.7",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 5, OutputCost: 25, CachedReadCost: 0.5, CachedWriteCost: 6.25,
-				Tag: "legacy", Description: "Previous-generation Opus, kept for compatibility",
-			},
-			{
-				ModelID: "claude-sonnet-4-6", ModelName: "Claude Sonnet 4.6",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 3, OutputCost: 15, CachedReadCost: 0.3, CachedWriteCost: 3.75,
-				Tag: "legacy", Description: "Previous-generation Sonnet, kept for compatibility",
-			},
-		},
-	},
-	"openai": {
-		Name:      "openai",
-		Label:     "OpenAI",
-		IconKey:   "openai",
-		APIFormat: "openai-completions",
-		BaseURL:   "https://api.openai.com/",
-		Models: []catalogRootModel{
-			{
-				ModelID: "gpt-6-astra", ModelName: "GPT-6 Astra",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 10, OutputCost: 50, CachedReadCost: 1, CachedWriteCost: 12.5,
-				Tag: "flagship", Description: "For the most demanding reasoning, coding, and agentic work",
-			},
-			{
-				ModelID: "gpt-6-sol", ModelName: "GPT-6 Sol",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 2, OutputCost: 10, CachedReadCost: 0.2, CachedWriteCost: 2.5,
-				Tag: "balanced", Description: "For complex coding and agentic workflows",
-			},
-			{
-				ModelID: "gpt-6.1-terra", ModelName: "GPT-6.1 Terra",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 1, OutputCost: 5, CachedReadCost: 0.05, CachedWriteCost: 1.25,
-				Tag: "balanced", Description: "For visual reasoning, precise computer use, and clear writing",
-			},
-			{
-				ModelID: "gpt-6-luna", ModelName: "GPT-6 Luna",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 0.1, OutputCost: 0.5, CachedReadCost: 0.01, CachedWriteCost: 0.125,
-				Tag: "speed", Description: "For focused, high-volume tasks",
-			},
-			{
-				ModelID: "gpt-5.6-sol", ModelName: "GPT-5.6 Sol",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 4, OutputCost: 20, CachedReadCost: 0.4, CachedWriteCost: 5,
-				Tag: "flagship", Description: "Flagship model for complex professional work",
-			},
-			{
-				ModelID: "gpt-5.6-terra", ModelName: "GPT-5.6 Terra",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 2, OutputCost: 12, CachedReadCost: 0.2, CachedWriteCost: 2.5,
-				Tag: "balanced", Description: "Balances intelligence and cost",
-			},
-			{
-				ModelID: "gpt-5.6-luna", ModelName: "GPT-5.6 Luna",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 0.2, OutputCost: 1.2, CachedReadCost: 0.02, CachedWriteCost: 0.25,
-				Tag: "speed", Description: "Optimized for cost-sensitive, high-volume workloads",
-			},
-			{
-				ModelID: "gpt-5.5", ModelName: "GPT-5.5",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 5, OutputCost: 30, CachedReadCost: 0.5, CachedWriteCost: 0,
-				Tag: "legacy", Description: "Previous-generation flagship, kept for compatibility",
-			},
-			{
-				ModelID: "gpt-5.4", ModelName: "GPT-5.4",
-				Reasoning: true, Vision: true,
-				ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
-				InputCost: 2.5, OutputCost: 15, CachedReadCost: 0.25, CachedWriteCost: 0,
-				Tag: "legacy", Description: "Previous-generation model, kept for compatibility",
+		"anthropic": {
+			Name:      "anthropic",
+			Label:     "Anthropic",
+			IconKey:   "anthropic",
+			APIFormat: "anthropic-messages",
+			BaseURL:   "https://api.anthropic.com/",
+			Models: []catalogRootModel{
+				{
+					ModelID: "claude-fable-5-1", ModelName: "Claude Fable 5.1",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 10, OutputCost: 50, CachedReadCost: 0.25, CachedWriteCost: 12.5,
+					Tag: "flagship", Description: "For demanding reasoning and long-horizon agentic work",
+				},
+				{
+					ModelID: "claude-opus-5-5", ModelName: "Claude Opus 5.5",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 4, OutputCost: 20, CachedReadCost: 0.2, CachedWriteCost: 5,
+					Tag: "flagship", Description: "For long-running agentic coding and knowledge work",
+				},
+				{
+					ModelID: "claude-sonnet-5-5", ModelName: "Claude Sonnet 5.5",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 2, OutputCost: 10, CachedReadCost: 0.1, CachedWriteCost: 2.5,
+					Tag: "balanced", Description: "The best combination of speed and intelligence",
+				},
+				{
+					ModelID: "claude-haiku-5-5", ModelName: "Claude Haiku 5.5",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 0.1, OutputCost: 0.5, CachedReadCost: 0.01, CachedWriteCost: 0.125,
+					Tag: "speed", Description: "For high-volume, latency-sensitive tasks",
+				},
+				{
+					ModelID: "claude-opus-5", ModelName: "Claude Opus 5",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 5, OutputCost: 25, CachedReadCost: 0.5, CachedWriteCost: 6.25,
+					Tag: "flagship", Description: "For complex agentic coding and enterprise work",
+				},
+				{
+					ModelID: "claude-sonnet-5", ModelName: "Claude Sonnet 5",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 2, OutputCost: 10, CachedReadCost: 0.2, CachedWriteCost: 2.5,
+					Tag: "balanced", Description: "The best combination of speed and intelligence",
+				},
+				{
+					ModelID: "claude-haiku-4-5", ModelName: "Claude Haiku 4.5",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(200000), MaxTokens: catalogIntPtr(64000),
+					InputCost: 1, OutputCost: 5, CachedReadCost: 0.1, CachedWriteCost: 1.25,
+					Tag: "speed", Description: "The fastest model with near-frontier intelligence",
+				},
+				{
+					ModelID: "claude-opus-4-8", ModelName: "Claude Opus 4.8",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 5, OutputCost: 25, CachedReadCost: 0.5, CachedWriteCost: 6.25,
+					Tag: "legacy", Description: "Previous-generation Opus, kept for compatibility",
+				},
+				{
+					ModelID: "claude-opus-4-7", ModelName: "Claude Opus 4.7",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 5, OutputCost: 25, CachedReadCost: 0.5, CachedWriteCost: 6.25,
+					Tag: "legacy", Description: "Previous-generation Opus, kept for compatibility",
+				},
+				{
+					ModelID: "claude-sonnet-4-6", ModelName: "Claude Sonnet 4.6",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1000000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 3, OutputCost: 15, CachedReadCost: 0.3, CachedWriteCost: 3.75,
+					Tag: "legacy", Description: "Previous-generation Sonnet, kept for compatibility",
+				},
 			},
 		},
-	},
+		"openai": {
+			Name:      "openai",
+			Label:     "OpenAI",
+			IconKey:   "openai",
+			APIFormat: "openai-completions",
+			BaseURL:   "https://api.openai.com/",
+			Models: []catalogRootModel{
+				{
+					ModelID: "gpt-6-astra", ModelName: "GPT-6 Astra",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 10, OutputCost: 50, CachedReadCost: 1, CachedWriteCost: 12.5,
+					Tag: "flagship", Description: "For the most demanding reasoning, coding, and agentic work",
+				},
+				{
+					ModelID: "gpt-6-sol", ModelName: "GPT-6 Sol",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 2, OutputCost: 10, CachedReadCost: 0.2, CachedWriteCost: 2.5,
+					Tag: "balanced", Description: "For complex coding and agentic workflows",
+				},
+				{
+					ModelID: "gpt-6.1-terra", ModelName: "GPT-6.1 Terra",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 1, OutputCost: 5, CachedReadCost: 0.05, CachedWriteCost: 1.25,
+					Tag: "balanced", Description: "For visual reasoning, precise computer use, and clear writing",
+				},
+				{
+					ModelID: "gpt-6-luna", ModelName: "GPT-6 Luna",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 0.1, OutputCost: 0.5, CachedReadCost: 0.01, CachedWriteCost: 0.125,
+					Tag: "speed", Description: "For focused, high-volume tasks",
+				},
+				{
+					ModelID: "gpt-5.6-sol", ModelName: "GPT-5.6 Sol",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 4, OutputCost: 20, CachedReadCost: 0.4, CachedWriteCost: 5,
+					Tag: "flagship", Description: "Flagship model for complex professional work",
+				},
+				{
+					ModelID: "gpt-5.6-terra", ModelName: "GPT-5.6 Terra",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 2, OutputCost: 12, CachedReadCost: 0.2, CachedWriteCost: 2.5,
+					Tag: "balanced", Description: "Balances intelligence and cost",
+				},
+				{
+					ModelID: "gpt-5.6-luna", ModelName: "GPT-5.6 Luna",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 0.2, OutputCost: 1.2, CachedReadCost: 0.02, CachedWriteCost: 0.25,
+					Tag: "speed", Description: "Optimized for cost-sensitive, high-volume workloads",
+				},
+				{
+					ModelID: "gpt-5.5", ModelName: "GPT-5.5",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 5, OutputCost: 30, CachedReadCost: 0.5, CachedWriteCost: 0,
+					Tag: "legacy", Description: "Previous-generation flagship, kept for compatibility",
+				},
+				{
+					ModelID: "gpt-5.4", ModelName: "GPT-5.4",
+					Reasoning: true, Vision: true,
+					ContextWindow: catalogIntPtr(1050000), MaxTokens: catalogIntPtr(128000),
+					InputCost: 2.5, OutputCost: 15, CachedReadCost: 0.25, CachedWriteCost: 0,
+					Tag: "legacy", Description: "Previous-generation model, kept for compatibility",
+				},
+			},
+		},
 	}
 
 	// The ChatGPT OAuth/Codex catalog entry must expose the same model choices
@@ -556,18 +627,18 @@ func exchangeCodexOAuth(ctx context.Context, in *providerOAuthRequest) (
 	if in == nil || strings.TrimSpace(in.CodeVerifier) == "" || strings.TrimSpace(in.RedirectURL) == "" {
 		return "", "", "", "", 0, fmt.Errorf("oauth.code_verifier and oauth.redirect_url are required")
 	}
-	code, _, parseErr := llmgateway.ExtractCodeAndState(in.RedirectURL)
+	code, _, parseErr := internalproxy.ExtractCodeAndState(in.RedirectURL)
 	if parseErr != nil {
 		return "", "", "", "", 0, parseErr
 	}
 	if code == "" {
 		return "", "", "", "", 0, fmt.Errorf("redirect URL does not contain an auth code")
 	}
-	tok, err := llmgateway.ExchangeCodexAuthCode(ctx, code, in.CodeVerifier, llmgateway.CodexOAuthRedirectURI)
+	tok, err := internalproxy.ExchangeCodexAuthCode(ctx, code, in.CodeVerifier, internalproxy.CodexOAuthRedirectURI)
 	if err != nil {
 		return "", "", "", "", 0, err
 	}
-	return llmgateway.BuildOAuthFieldsFromTokens(tok)
+	return internalproxy.BuildOAuthFieldsFromTokens(tok)
 }
 
 type providerResp struct {
@@ -665,7 +736,7 @@ func CreateProvider(w http.ResponseWriter, r *http.Request) {
 	if apiType == "" {
 		apiType = "openai-completions"
 	}
-	if llmgateway.IsOAuthAPIType(apiType) {
+	if internalproxy.IsOAuthAPIType(apiType) {
 		if body.OAuth == nil {
 			writeError(w, http.StatusBadRequest, "OAuth completion required for openai-codex-responses providers")
 			return
@@ -712,7 +783,7 @@ func CreateProvider(w http.ResponseWriter, r *http.Request) {
 		}
 		p.InstanceID = body.InstanceID
 	}
-	if llmgateway.IsOAuthAPIType(apiType) {
+	if internalproxy.IsOAuthAPIType(apiType) {
 		encA, encR, email, accountID, expiresAt, err := exchangeCodexOAuth(r.Context(), body.OAuth)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "ChatGPT login failed: "+err.Error())
@@ -742,7 +813,7 @@ func CreateProvider(w http.ResponseWriter, r *http.Request) {
 		if database.DB.First(&inst, *p.InstanceID).Error == nil {
 			enabledIDs := parseEnabledProviders(inst.EnabledProviders)
 			allIDs := allProviderIDsForInstance(inst.ID, enabledIDs)
-			if err := llmgateway.EnsureKeysForInstance(inst.ID, allIDs); err != nil {
+			if err := internalproxy.EnsureKeysForInstance(inst.ID, allIDs); err != nil {
 				log.Printf("Failed to ensure gateway keys for instance %d after provider create: %s", inst.ID, utils.SanitizeForLog(err.Error()))
 			}
 			reconfigureInstanceAsync(inst.ID)
@@ -801,7 +872,7 @@ func UpdateProvider(w http.ResponseWriter, r *http.Request) {
 		p.APIKey = encrypted
 	}
 	if body.OAuth != nil {
-		if !llmgateway.IsOAuthAPIType(p.APIType) {
+		if !internalproxy.IsOAuthAPIType(p.APIType) {
 			writeError(w, http.StatusBadRequest, "Provider does not use OAuth")
 			return
 		}
@@ -843,11 +914,11 @@ func RefreshProviderOAuth(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusForbidden, "Access denied")
 		return
 	}
-	if !llmgateway.IsOAuthAPIType(p.APIType) {
+	if !internalproxy.IsOAuthAPIType(p.APIType) {
 		writeError(w, http.StatusBadRequest, "Provider does not use OAuth")
 		return
 	}
-	if _, _, err := llmgateway.ForceRefreshOAuthToken(r.Context(), uint(id)); err != nil {
+	if _, _, err := internalproxy.ForceRefreshOAuthToken(r.Context(), uint(id)); err != nil {
 		writeError(w, http.StatusBadGateway, "ChatGPT token refresh failed: "+err.Error())
 		return
 	}
@@ -892,23 +963,22 @@ func pushProviderUpdateToInstances(providerID uint) {
 			continue
 		}
 		allIDs := allProviderIDsForInstance(inst.ID, ids)
-		llmgateway.EnsureKeysForInstance(inst.ID, allIDs)
+		internalproxy.EnsureKeysForInstance(inst.ID, allIDs)
 		database.DB.First(&inst, inst.ID)
 		models := resolveInstanceModels(inst)
-		gatewayProviders := resolveGatewayProviders(inst)
+		gatewayProviders := resolveLLMProviders(inst)
 		instID := inst.ID
 		instName := inst.Name
 		go func() {
 			bgCtx := context.Background()
-			sshClient, err := SSHMgr.WaitForSSH(bgCtx, instID, 30*time.Second)
-			if err != nil {
+			if _, err := SSHMgr.WaitForSSH(bgCtx, instID, 30*time.Second); err != nil {
 				log.Printf("Failed to get SSH connection for instance %d during provider update: %s", instID, utils.SanitizeForLog(err.Error()))
 				return
 			}
 			ConfigureInstance(
-				bgCtx, orch, sshproxy.NewSSHInstance(sshClient), instName,
+				bgCtx, orch, instID, instName,
 				models, gatewayProviders,
-				config.Cfg.LLMGatewayPort,
+				config.Cfg.InternalProxyPort,
 			)
 		}()
 	}
@@ -931,23 +1001,22 @@ func reconfigureInstanceAsync(instID uint) {
 	}
 	enabledIDs := parseEnabledProviders(inst.EnabledProviders)
 	allIDs := allProviderIDsForInstance(inst.ID, enabledIDs)
-	llmgateway.EnsureKeysForInstance(inst.ID, allIDs)
+	internalproxy.EnsureKeysForInstance(inst.ID, allIDs)
 	database.DB.First(&inst, inst.ID)
 	models := resolveInstanceModels(inst)
-	gatewayProviders := resolveGatewayProviders(inst)
+	gatewayProviders := resolveLLMProviders(inst)
 	instName := inst.Name
 	safeID := inst.ID
 	go func() {
 		bgCtx := context.Background()
-		sshClient, err := SSHMgr.WaitForSSH(bgCtx, safeID, 30*time.Second)
-		if err != nil {
+		if _, err := SSHMgr.WaitForSSH(bgCtx, safeID, 30*time.Second); err != nil {
 			log.Printf("Failed to get SSH connection for instance %d during reconfigure: %s", safeID, utils.SanitizeForLog(err.Error()))
 			return
 		}
 		ConfigureInstance(
-			bgCtx, orch, sshproxy.NewSSHInstance(sshClient), instName,
+			bgCtx, orch, safeID, instName,
 			models, gatewayProviders,
-			config.Cfg.LLMGatewayPort,
+			config.Cfg.InternalProxyPort,
 		)
 	}()
 }
@@ -1103,8 +1172,8 @@ func DeleteProvider(w http.ResponseWriter, r *http.Request) {
 
 	ownerInstanceID := p.InstanceID
 
-	// Cascade-delete gateway keys (API key is on the provider row itself)
-	database.DB.Where("provider_id = ?", id).Delete(&database.LLMGatewayKey{})
+	// Cascade-delete virtual keys (API key is on the provider row itself)
+	database.DB.Where("provider_id = ?", id).Delete(&database.LLMProxyKey{})
 	database.DB.Delete(&p)
 
 	var remaining int64
@@ -1500,8 +1569,8 @@ func probeProviderURL(ctx context.Context, baseURL, pathSuffix, apiType, apiKey 
 	}
 
 	// Set auth and probe headers via API type abstraction
-	at := llmgateway.GetAPIType(apiType)
-	at.SetAuthHeader(req, llmgateway.AuthMaterial{APIKey: apiKey})
+	at := internalproxy.GetAPIType(apiType)
+	at.SetAuthHeader(req, internalproxy.AuthMaterial{APIKey: apiKey})
 	at.ProbeHeaders(req)
 
 	resp, doErr := providerProbeClient.Do(req)
@@ -1531,7 +1600,7 @@ func TestProviderKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	at := llmgateway.GetAPIType(body.APIType)
+	at := internalproxy.GetAPIType(body.APIType)
 	probePath := strings.TrimPrefix(at.ProbeURL(body.BaseURL), strings.TrimRight(body.BaseURL, "/"))
 
 	statusCode, respBody, err := probeProviderURL(r.Context(), body.BaseURL, probePath, body.APIType, body.APIKey)

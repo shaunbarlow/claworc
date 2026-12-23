@@ -7,7 +7,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/gluk-w/claworc/control-plane/internal/sshproxy"
+	"github.com/gluk-w/claworc/control-plane/internal/agentshim/openclawnative"
 	"github.com/gluk-w/claworc/control-plane/internal/utils"
 )
 
@@ -118,7 +118,7 @@ func EnsureChannelPluginInstalled(instanceID uint, instanceName, channelID strin
 		// Restart the gateway so the freshly-discovered plugin goes through
 		// applyPluginAutoEnable, which is what actually turns it on -- the
 		// install alone leaves it discovered but disabled.
-		if _, _, _, err := sshproxy.NewSSHInstance(client).ExecOpenclaw(ctx, "gateway", "stop", "--force"); err != nil {
+		if _, _, _, err := openclawnative.NewSSHInstance(client).ExecOpenclaw(ctx, "gateway", "stop", "--force"); err != nil {
 			log.Printf("plugin-install: %s: installed %s but could not restart the gateway: %v", name, spec, err)
 			return
 		}

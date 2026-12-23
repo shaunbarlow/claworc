@@ -12,9 +12,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/gluk-w/claworc/control-plane/internal/agentshim/openclawnative"
 	"github.com/gluk-w/claworc/control-plane/internal/database"
 	"github.com/gluk-w/claworc/control-plane/internal/middleware"
-	"github.com/gluk-w/claworc/control-plane/internal/sshproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/taskmanager"
 	"github.com/gluk-w/claworc/control-plane/internal/utils"
 	"github.com/go-chi/chi/v5"
@@ -47,9 +47,9 @@ var pluginIDRegex = regexp.MustCompile(`^[a-z0-9]+(-[a-z0-9]+)*$`)
 // pluginListProbeTimeout / pluginListCacheTTL mirror the channel-plugin probe
 // budgets (see channel_plugin_status.go) -- same command, same cost.
 const (
-	pluginListProbeTimeout = 90 * time.Second
-	pluginListCacheTTL     = 2 * time.Minute
-	pluginActionSSHTimeout = 30 * time.Second
+	pluginListProbeTimeout   = 90 * time.Second
+	pluginListCacheTTL       = 2 * time.Minute
+	pluginActionSSHTimeout   = 30 * time.Second
 	pluginInstallTaskSSHWait = 3 * time.Minute
 )
 
@@ -327,7 +327,7 @@ func InstallInstancePlugin(w http.ResponseWriter, r *http.Request) {
 		if h != nil {
 			h.UpdateMessage("restarting gateway")
 		}
-		if _, _, _, err := sshproxy.NewSSHInstance(client).ExecOpenclaw(ctx, "gateway", "stop", "--force"); err != nil {
+		if _, _, _, err := openclawnative.NewSSHInstance(client).ExecOpenclaw(ctx, "gateway", "stop", "--force"); err != nil {
 			return fmt.Errorf("installed but could not restart the gateway: %w", err)
 		}
 		invalidateInstancePlugins(instanceID)
@@ -391,7 +391,7 @@ func runPluginConfigAction(instanceID uint, args ...string) pluginActionResult {
 	if res.code != 0 {
 		return pluginActionResult{Error: utils.SanitizeForLog(res.stderr)}
 	}
-	if _, _, _, err := sshproxy.NewSSHInstance(client).ExecOpenclaw(context.Background(), "gateway", "stop", "--force"); err != nil {
+	if _, _, _, err := openclawnative.NewSSHInstance(client).ExecOpenclaw(context.Background(), "gateway", "stop", "--force"); err != nil {
 		return pluginActionResult{OK: true, Error: "applied, but could not restart the gateway: " + err.Error()}
 	}
 	invalidateInstancePlugins(instanceID)
@@ -486,7 +486,7 @@ func UninstallInstancePlugin(w http.ResponseWriter, r *http.Request) {
 		if h != nil {
 			h.UpdateMessage("restarting gateway")
 		}
-		if _, _, _, err := sshproxy.NewSSHInstance(client).ExecOpenclaw(ctx, "gateway", "stop", "--force"); err != nil {
+		if _, _, _, err := openclawnative.NewSSHInstance(client).ExecOpenclaw(ctx, "gateway", "stop", "--force"); err != nil {
 			return fmt.Errorf("uninstalled but could not restart the gateway: %w", err)
 		}
 		invalidateInstancePlugins(instanceID)

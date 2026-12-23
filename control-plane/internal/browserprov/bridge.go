@@ -12,6 +12,7 @@ import (
 
 	"github.com/gluk-w/claworc/control-plane/internal/database"
 	"github.com/gluk-w/claworc/control-plane/internal/envvars"
+	"github.com/gluk-w/claworc/control-plane/internal/outboundproxy"
 	"github.com/gluk-w/claworc/control-plane/internal/taskmanager"
 )
 
@@ -29,12 +30,6 @@ type SettingsReader interface {
 type settingsAdapter struct{}
 
 func (settingsAdapter) GetSetting(key string) (string, error) { return database.GetSetting(key) }
-
-// ErrBrowserDisabled is returned by EnsureSession (and everything that funnels
-// through it: DialCDP, DialVNC, explicit start) when the instance has
-// BrowserEnabled=false. Handlers match on it to return a distinct
-// "disabled" response instead of a generic spawn failure.
-var ErrBrowserDisabled = errors.New("browser is disabled for this agent")
 
 // BrowserBridge is the single coordinator for non-legacy instances. The CDP
 // agent-listener tunnel and the desktop VNC handler both call DialCDP /
@@ -63,6 +58,12 @@ type BrowserBridge struct {
 	// 60 s periodic health check.
 	stateCbMu             sync.RWMutex
 	onSessionStateChanged func(instanceID uint)
+
+	// onSessionReady runs after CDP answers but before the session is
+	// reported running, so anything it installs (e.g. the virtual WebAuthn
+	// authenticator, internal/browserauthn) is in place before the agent's
+	// first CDP command. Errors are logged and never fail the spawn.
+	onSessionReady func(ctx context.Context, instanceID uint) error
 
 	cancel func()
 }
@@ -108,14 +109,6 @@ func (b *BrowserBridge) Close() {
 // userID is the initiator for TaskManager attribution. Use 0 for system
 // callers (e.g., the agent-listener loop reacting to an inbound CDP byte).
 func (b *BrowserBridge) EnsureSession(ctx context.Context, instanceID, userID uint) error {
-	// Hard per-instance gate. Checked before the fast path so a pod that is
-	// somehow still running for a freshly-disabled instance can't refresh its
-	// session row and dodge the reaper.
-	var gate database.Instance
-	if err := database.DB.Select("browser_enabled").First(&gate, instanceID).Error; err == nil && !gate.BrowserEnabled {
-		return ErrBrowserDisabled
-	}
-
 	// Fast path: existing running session.
 	if status, err := b.provider.SessionStatus(ctx, instanceID); err == nil && status == StatusRunning {
 		// Refresh DB row so the reaper doesn't miss a recently-created session.
@@ -202,6 +195,24 @@ func (b *BrowserBridge) SetOnSessionStateChanged(cb func(instanceID uint)) {
 	b.stateCbMu.Lock()
 	b.onSessionStateChanged = cb
 	b.stateCbMu.Unlock()
+}
+
+// SetOnSessionReady installs the session-ready hook (see onSessionReady).
+// Pass nil to clear.
+func (b *BrowserBridge) SetOnSessionReady(cb func(ctx context.Context, instanceID uint) error) {
+	b.stateCbMu.Lock()
+	b.onSessionReady = cb
+	b.stateCbMu.Unlock()
+}
+
+// DialCDPIfRunning dials the browser's CDP port only when a session is
+// already running — it never spawns one and does not count as activity, so
+// long-lived control-plane connections don't keep an idle browser alive.
+func (b *BrowserBridge) DialCDPIfRunning(ctx context.Context, instanceID uint) (io.ReadWriteCloser, error) {
+	if !b.IsCDPReady(ctx, instanceID) {
+		return nil, errors.New("browser session not running")
+	}
+	return b.provider.DialCDP(ctx, instanceID)
 }
 
 func (b *BrowserBridge) notifySessionStateChanged(instanceID uint) {
@@ -331,6 +342,11 @@ func (b *BrowserBridge) doSpawn(ctx context.Context, h *taskmanager.Handle, inst
 	// Merge global defaults with per-instance overrides so the browser pod
 	// receives the same user-defined env vars as the agent container.
 	mergedEnv := envvars.Merge(envvars.LoadGlobal(), envvars.LoadInstance(inst))
+	// Outbound proxy: svc-proxy in the browser image forwards Chromium through
+	// it, handling upstream auth that Chromium's --proxy-server can't carry.
+	if proxyURL := outboundproxy.Effective(inst); proxyURL != "" {
+		mergedEnv[outboundproxy.BrowserEnvKey] = proxyURL
+	}
 
 	if _, err := b.provider.EnsureSession(ctx, instanceID, SessionParams{
 		Image:         image,
@@ -349,6 +365,16 @@ func (b *BrowserBridge) doSpawn(ctx context.Context, h *taskmanager.Handle, inst
 	if err := b.waitForCDPReady(ctx, instanceID, b.readyTimeout()); err != nil {
 		_ = database.UpdateBrowserSessionStatus(instanceID, "error", err.Error())
 		return err
+	}
+
+	b.stateCbMu.RLock()
+	ready := b.onSessionReady
+	b.stateCbMu.RUnlock()
+	if ready != nil {
+		h.UpdateMessage("Configuring browser")
+		if err := ready(ctx, instanceID); err != nil {
+			log.Printf("browserprov: session-ready hook instance=%d: %v", instanceID, err)
+		}
 	}
 
 	_ = database.UpdateBrowserSessionStatus(instanceID, "running", "")

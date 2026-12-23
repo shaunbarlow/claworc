@@ -1,0 +1,206 @@
+#!/command/with-contenv bash
+
+export HOME=/home/claworc
+
+# s6 owns the gateway lifecycle in this image. If doctor is invoked manually,
+# keep it from attempting native service repair; service lifecycle actions
+# belong to this external supervisor.
+export OPENCLAW_SERVICE_REPAIR_POLICY=external
+
+# Heavy work (`openclaw doctor --fix`, `openclaw onboard`, TOOLS.md install)
+# runs at image build time; init-openclaw-seed (a oneshot that runs before
+# this service) copies the baked /opt/openclaw-skeleton/.openclaw onto the
+# PVC on first boot. By the time we get here, the remaining startup work is
+# applying env-driven config overrides and reconciling channel plugins.
+
+# The skeleton is only seeded onto an empty volume, so build-time doctor never
+# touches state persisted by an older image. When an image upgrade moves
+# OpenClaw onto a newer state schema, the gateway refuses to open the old
+# agent databases (SqliteSchemaMismatchError) and s6 restarts it forever.
+# Run doctor once per OpenClaw version change, before the gateway holds the
+# databases; doctor keeps its own pre-migration backups. The stamp is written
+# only on success so a failed migration is retried on the next start.
+doctor_stamp=/home/claworc/.openclaw/.claworc-doctor-version
+openclaw_version="$(s6-setuidgid claworc openclaw --version 2>/dev/null | head -1)"
+if [ -n "$openclaw_version" ] && [ "$(cat "$doctor_stamp" 2>/dev/null)" != "$openclaw_version" ]; then
+    echo "svc-openclaw: OpenClaw version changed ($(cat "$doctor_stamp" 2>/dev/null || echo unknown) -> $openclaw_version); running doctor --fix"
+    if s6-setuidgid claworc openclaw doctor --fix --non-interactive >> /var/log/claworc/openclaw.log 2>&1; then
+        s6-setuidgid claworc sh -c "printf '%s\n' '$openclaw_version' > '$doctor_stamp'"
+    else
+        echo "svc-openclaw: doctor --fix failed; see /var/log/claworc/openclaw.log"
+    fi
+fi
+
+# Slack and Discord are separate npm plugins rather than dependencies of the
+# openclaw package. For a channel configured through Claworc, install its
+# Managed plugins persist on the instance volume. Snapshot the registry once,
+# then install only packages that are absent. This avoids four npm registry
+# operations on every gateway restart while retaining a best-effort first-boot
+# recovery path for fresh volumes and missing plugins.
+installed_plugins="$(s6-setuidgid claworc openclaw plugins list --json 2>/dev/null || printf '{\"plugins\":[]}')"
+plugin_installed() {
+    printf '%s' "$installed_plugins" | node -e '
+        let raw = "";
+        process.stdin.on("data", (chunk) => { raw += chunk; });
+        process.stdin.on("end", () => {
+            try {
+                const pkg = process.argv[1];
+                const plugins = JSON.parse(raw).plugins || [];
+                process.exit(plugins.some((p) => String(p.source || "").includes(pkg)) ? 0 : 1);
+            } catch {
+                process.exit(1);
+            }
+        });
+    ' "$1"
+}
+ensure_plugin() {
+    local package="$1"
+    if plugin_installed "$package"; then
+        return 0
+    fi
+    s6-setuidgid claworc openclaw plugins install "$package" --accept-capabilities \
+        || echo "svc-openclaw: could not install $package (continuing)"
+}
+
+# The context engine is a versioned Claworc dependency, unlike optional
+# channel plugins. The desired npm spec is rendered from the control-plane's
+# allowlist, so boot converges persisted plugin state to that exact release
+# instead of following npm's latest tag or leaving a stale PVC install alive.
+#
+# `plugins install` accepts an `npm:`-prefixed spec, but `plugins update`
+# (OpenClaw 2026.9.x) resolves its argument against tracked installs and
+# rejects the prefix with "No tracked plugin or hook pack found", so the
+# update gets the bare package spec.
+#
+# An update failure (registry unreachable, release pulled, CLI change) must not
+# take the agent down: the engine is already installed and loadable, so keep
+# running on that release and leave the pin to converge on a later boot. Only a
+# missing engine is fatal, because config selects it as the context engine.
+ensure_versioned_plugin() {
+    local package="$1"
+    local spec="$2"
+    if plugin_installed "$package"; then
+        s6-setuidgid claworc openclaw plugins update "${spec#npm:}" --accept-capabilities \
+            || echo "svc-openclaw: could not update context engine to $spec; continuing with the installed release"
+        return 0
+    fi
+    s6-setuidgid claworc openclaw plugins install "$spec" --accept-capabilities \
+        || { echo "svc-openclaw: could not install required context engine $spec"; return 1; }
+}
+
+if [ -n "$OPENCLAW_INITIAL_SLACK" ]; then
+    ensure_plugin @openclaw/slack
+fi
+if [ -n "$OPENCLAW_INITIAL_DISCORD" ]; then
+    ensure_plugin @openclaw/discord
+fi
+if [ -n "$OPENCLAW_INITIAL_BRAVE_PLUGIN" ]; then
+    ensure_plugin @openclaw/brave-plugin
+fi
+if [ -n "$OPENCLAW_INITIAL_CONTEXT_ENGINE_PLUGIN" ]; then
+    ensure_versioned_plugin @martian-engineering/lossless-claw "$OPENCLAW_INITIAL_CONTEXT_ENGINE_PLUGIN" || exit 1
+fi
+
+# Always reaffirm gateway settings — these are baked into the skeleton too,
+# but writing them here keeps a single source of truth and lets ops change
+# them by editing this file without rebuilding the image.
+s6-setuidgid claworc openclaw config set gateway.mode local
+# Newer openclaw rejects host-alias values (e.g. `localhost`) for gateway.bind
+# and demands a bind-mode keyword (lan/loopback/custom/tailnet/auto) instead.
+s6-setuidgid claworc openclaw config set gateway.bind loopback
+# REGRESSION NOTE (2026-08-31): this write was removed once on the theory
+# that dangerouslyDisableDeviceAuth is "retired and fully inert" per
+# https://docs.openclaw.ai/gateway/security#control-ui-over-http. That claim
+# is accurate for the not-yet-shipped OpenClaw 2.0 (v2026.8.1) docs, but this
+# fleet runs 2026.7.1-2, where the key is still a live, functioning schema
+# field (confirmed in the installed zod schema) that actively gates Control
+# UI device-identity enforcement -- not inert here at all.
+#
+# More fundamentally, the key is load-bearing for Claworc regardless of
+# openclaw version: control-plane's ControlProxy
+# (control-plane/internal/handlers/control.go) is a server-side Go
+# WebSocket proxy with no browser runtime, so it can never generate or
+# present the Ed25519 device identity OpenClaw's normal pairing flow
+# expects from a real browser. Without this bypass, every Claworc-proxied
+# Control UI connection is rejected with "control ui requires device
+# identity (use HTTPS or localhost secure context)" -- broke Shaun's
+# Control UI access on 2026-08-31 the moment the container restarted onto
+# an image built from the commit that dropped this write. Do not remove it
+# again without first replacing Claworc's proxy auth path with something
+# evaluateMissingDeviceIdentity actually accepts for a device-less
+# connection (trusted-proxy auth mode, or an equivalent) -- and re-verify
+# against the openclaw version actually running in this image, not just
+# current docs. See MEMORY.md 2026-08-31 for the full incident writeup.
+s6-setuidgid claworc openclaw config set gateway.controlUi.dangerouslyDisableDeviceAuth true
+
+# Set Control UI base path for reverse proxy
+if [ -n "$CLAWORC_INSTANCE_ID" ]; then
+    s6-setuidgid claworc openclaw config set gateway.controlUi.basePath "/openclaw/${CLAWORC_INSTANCE_ID}/"
+fi
+
+# Set token if provided, accepting the shim-contract token as a fallback.
+if [ -z "$OPENCLAW_GATEWAY_TOKEN" ] && [ -n "$CLAWORC_AGENT_TOKEN" ]; then
+    OPENCLAW_GATEWAY_TOKEN="$CLAWORC_AGENT_TOKEN"
+fi
+if [ -n "$OPENCLAW_GATEWAY_TOKEN" ]; then
+    s6-setuidgid claworc openclaw config set gateway.auth.token "$OPENCLAW_GATEWAY_TOKEN"
+fi
+
+# Initial LLM configuration has exactly one source: the generic shim document
+# wins, then the legacy atomic batch, then the older separate provider/model
+# variables. Never fall back after an error: that would silently apply stale
+# routing. The shim and batch paths apply related settings atomically.
+if [ -n "$CLAWORC_INITIAL_LLM_CONFIG" ]; then
+    if ! printf '%s' "$CLAWORC_INITIAL_LLM_CONFIG" | /opt/claworc/shim/configure-llm; then
+        echo "svc-agent: initial LLM configuration failed; retrying on restart" >&2
+        exit 1
+    fi
+elif [ -n "$OPENCLAW_INITIAL_CONFIG_BATCH" ]; then
+    if ! s6-setuidgid claworc openclaw config set --batch-json "$OPENCLAW_INITIAL_CONFIG_BATCH" --replace; then
+        echo "svc-agent: initial LLM batch failed; retrying on restart" >&2
+        exit 1
+    fi
+else
+    # Legacy fallback: providers must exist before model references are set.
+    if [ -n "$OPENCLAW_INITIAL_PROVIDERS" ]; then
+        s6-setuidgid claworc openclaw config set models.providers "$OPENCLAW_INITIAL_PROVIDERS" --json || exit 1
+    fi
+    if [ -n "$OPENCLAW_INITIAL_MODELS" ]; then
+        s6-setuidgid claworc openclaw config set agents.defaults.model "$OPENCLAW_INITIAL_MODELS" --json || exit 1
+    fi
+fi
+
+# Apply the Claworc-managed Slack channel config. When set it is authoritative
+# for channels.slack, so channels removed in Claworc are dropped by the replace.
+# Tokens are never in this blob — OpenClaw reads SLACK_BOT_TOKEN/SLACK_APP_TOKEN
+# from the environment. When the env var is absent (Slack never configured via
+# Claworc), any manually edited channels.slack block is left untouched.
+if [ -n "$OPENCLAW_INITIAL_SLACK" ]; then
+    s6-setuidgid claworc openclaw config set channels.slack "$OPENCLAW_INITIAL_SLACK" --replace --json
+fi
+
+# Same contract for the Claworc-managed Discord config (token comes from the
+# DISCORD_BOT_TOKEN env var, never from this blob).
+if [ -n "$OPENCLAW_INITIAL_DISCORD" ]; then
+    s6-setuidgid claworc openclaw config set channels.discord "$OPENCLAW_INITIAL_DISCORD" --replace --json
+fi
+
+echo "Starting OpenClaw Gateway (foreground) as claworc..."
+# The gateway requires open, silent stdin. Keep the pipeline under a small
+# supervisor that waits for the gateway (not tail), propagates termination from
+# s6-svc -r to both children, and exits when the gateway exits so s6 restarts it.
+# init-setup links the legacy openclaw.log name to the shim's agent.log.
+exec bash -c '
+  tail -f /dev/null | s6-setuidgid claworc /usr/bin/openclaw gateway run >> /var/log/claworc/agent.log 2>&1 &
+  gateway=$!
+  keeper=$(jobs -p)
+  stopped=0
+  trap "stopped=1; kill -TERM \"\$gateway\" \"\$keeper\" 2>/dev/null || :" TERM INT
+  wait "$gateway"
+  status=$?
+  # A trapped signal interrupts wait; reap the gateway before s6 restarts us.
+  if [ "$stopped" -eq 1 ]; then wait "$gateway" 2>/dev/null || :; fi
+  kill -TERM "$keeper" 2>/dev/null || :
+  wait "$keeper" 2>/dev/null || :
+  exit "$status"
+'

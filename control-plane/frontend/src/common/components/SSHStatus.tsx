@@ -19,8 +19,8 @@ function formatTime(ts: string): string {
 const tunnelLabelMap: Record<string, string> = {
   VNC: "Browser",
   CDP: "Browser CDP",
-  Gateway: "OpenClaw",
-  LLMProxy: "API Gateway",
+  Gateway: "Agent Gateway",
+  InternalProxy: "Internal Proxy",
 };
 
 interface SSHStatusProps {

@@ -28,9 +28,6 @@ type ContainerOrchestrator interface {
 	// successful propagation from a missed one -- see EnsureEnvPropagated.
 	GetInstanceEnv(ctx context.Context, name string) (map[string]string, error)
 
-	// Config
-	UpdateInstanceConfig(ctx context.Context, name string, configJSON string) error
-
 	// Resources
 	UpdateResources(ctx context.Context, name string, params UpdateResourcesParams) error
 

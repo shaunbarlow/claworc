@@ -1,17 +1,18 @@
 import { useState, useEffect, useRef, createElement } from "react";
 import { Link, useParams, useNavigate, useLocation } from "react-router-dom";
-import { AlertTriangle, Eye, EyeOff, X, Maximize, ExternalLink, Plus } from "lucide-react";
+import { AlertTriangle, Eye, EyeOff, X, Plus } from "lucide-react";
 import { useAuth } from "@common/contexts/AuthContext";
 import { useTeam } from "@common/contexts/TeamContext";
 import StatusBadge from "@common/components/StatusBadge";
 import ActionButtons from "@common/components/ActionButtons";
+import AgentTypeIcon from "@common/components/AgentTypeIcon";
 import MonacoConfigEditor from "@common/components/MonacoConfigEditor";
+import { validateConfig } from "@common/utils/configValidation";
 import LogViewer from "@common/components/LogViewer";
 import TerminalPanel from "@common/components/TerminalPanel";
-import VncPanel from "@common/components/VncPanel";
-import ChatPanel from "@common/components/ChatPanel";
 import FileBrowser from "@common/components/FileBrowser";
 import { TabPlaceholder } from "@common/components/TabPlaceholder";
+import AgentChatWorkspace from "@common/components/AgentChatWorkspace";
 import EditInput from "@common/components/EditInput";
 import { useInstanceBackups } from "@common/hooks/useBackups";
 import SSHStatus from "@common/components/SSHStatus";
@@ -45,7 +46,6 @@ import InstanceSecretsPanel from "@common/components/InstanceSecretsPanel";
 import type { SecretGrant } from "@common/types/instance";
 import { useMutation, useQueries, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
-  setInstanceBrowserEnabled,
   fetchInstanceMemory,
   updateInstanceMemory,
   fetchInstanceContextEngine,
@@ -55,6 +55,7 @@ import type { InstanceMemoryUpdatePayload, InstanceContextEngineUpdatePayload } 
 import MemorySettingsEditor from "@common/components/MemorySettingsEditor";
 import ContextEngineSettingsEditor from "@common/components/ContextEngineSettingsEditor";
 import { fetchCatalogProviderDetail } from "@common/api/llm";
+import { fetchInstance } from "@common/api/instances";
 import type { CatalogProviderDetail } from "@common/api/llm";
 import ProviderIcon from "@common/components/ProviderIcon";
 import ProviderModelSelector from "@common/components/ProviderModelSelector";
@@ -69,18 +70,16 @@ import WebhookSection from "@common/components/WebhookSection";
 import SlackSection from "@common/components/SlackSection";
 import DiscordSection from "@common/components/DiscordSection";
 import PluginsSection from "@common/components/plugins/PluginsSection";
+import ConnectionsSection from "@common/components/ConnectionsSection";
 import LegacyBrowserBanner from "@common/components/LegacyBrowserBanner";
+import VirtualAuthenticatorSection from "@common/components/VirtualAuthenticatorSection";
 import AppToast from "@common/components/AppToast";
 import { infoToast, successToast, errorToast } from "@common/utils/toast";
 import toast from "react-hot-toast";
 import { useSSHStatus, useSSHEvents } from "@common/hooks/useSSHStatus";
 import { useInstanceLogs } from "@common/hooks/useInstanceLogs";
 import { useTerminal } from "@common/hooks/useTerminal";
-import { useDesktop } from "@common/hooks/useDesktop";
-import { useChat } from "@common/hooks/useChat";
-import { useChatViewMode } from "@common/hooks/useChatViewMode";
-import { stopBrowser } from "@common/api/browser";
-import type { InstanceUpdatePayload } from "@common/types/instance";
+import type { InstanceUpdatePayload, ProxyMode } from "@common/types/instance";
 import { buildSSHTooltip } from "@common/utils/sshTooltip";
 
 type Tab = "chat" | "terminal" | "files" | "config" | "logs" | "settings";
@@ -157,14 +156,10 @@ export default function AgentDetailPage() {
   const [activeTab, setActiveTab] = useState<Tab>(getTabFromHash());
   const { data: stats } = useInstanceStats(instanceId, activeTab === "settings");
   const [editedConfig, setEditedConfig] = useState<string | null>(null);
+  const [configParseError, setConfigParseError] = useState<string | null>(null);
   // Terminal/Chat are mounted once the user first visits the tab, then stay mounted
   const [terminalActivated, setTerminalActivated] = useState(getTabFromHash() === "terminal");
   const [chatActivated, setChatActivated] = useState(getTabFromHash() === "chat");
-  const [chatViewMode, setChatViewMode] = useChatViewMode(instanceId, instance?.browser_active);
-  // Hard per-agent browser gate: when the browser is disabled the pane can
-  // never be shown, regardless of the persisted browser_active preference.
-  const browserDisabled = instance?.browser_enabled === false;
-  const effectiveChatViewMode = browserDisabled ? "chat-only" : chatViewMode;
   const chatContainerRef = useRef<HTMLDivElement>(null);
 
   // SSH troubleshoot dialog
@@ -179,6 +174,9 @@ export default function AgentDetailPage() {
   // User-Agent override editing state
   const [editingUserAgent, setEditingUserAgent] = useState(false);
   const [pendingUserAgent, setPendingUserAgent] = useState<string | null>(null);
+  const [editingProxy, setEditingProxy] = useState(false);
+  const [pendingProxyMode, setPendingProxyMode] = useState<ProxyMode>("inherit");
+  const [pendingProxyUrl, setPendingProxyUrl] = useState("");
 
   // Search-provider override editing state
   const [editingBraveKey, setEditingBraveKey] = useState(false);
@@ -203,7 +201,7 @@ export default function AgentDetailPage() {
   const [editingResolution, setEditingResolution] = useState(false);
   const [pendingResolution, setPendingResolution] = useState<string | null>(null);
 
-  // Gateway providers editing state
+  // LLM proxy providers editing state
   const [editingGatewayProviders, setEditingGatewayProviders] = useState(false);
   const [pendingProviders, setPendingProviders] = useState<number[] | null>(null);
   const [pendingProviderModels, setPendingProviderModels] = useState<Record<number, string[]> | null>(null);
@@ -233,27 +231,6 @@ export default function AgentDetailPage() {
 
   const logsHook = useInstanceLogs(instanceId, activeTab === "logs");
   const termHook = useTerminal(instanceId, terminalActivated && instance?.status === "running");
-  const desktopHook = useDesktop(instanceId, chatActivated && effectiveChatViewMode === "chat-browser" && instance?.status === "running");
-  const chatHook = useChat(instanceId, chatActivated && instance?.status === "running");
-
-  // When the user hides the browser pane, also stop the on-demand browser pod
-  // so we don't burn resources on something nobody can see. Re-enabling the
-  // pane lets DesktopProxy/EnsureSession spin a fresh one back up automatically
-  // — no explicit start call needed here.
-  const lastViewModeRef = useRef(chatViewMode);
-  useEffect(() => {
-    if (!instance) return;
-    if (instance.is_legacy_embedded) return;
-    const prev = lastViewModeRef.current;
-    lastViewModeRef.current = chatViewMode;
-    if (prev === "chat-browser" && chatViewMode === "chat-only") {
-      stopBrowser(instanceId).catch(() => {
-        // Best-effort: a 404/stopped browser is fine; log nothing to avoid
-        // toast spam on a UI-only action.
-      });
-    }
-  }, [chatViewMode, instance, instanceId]);
-
   // Auto-send disabled — user sends first message manually
   // useEffect(() => { ... }, []);
 
@@ -263,22 +240,6 @@ export default function AgentDetailPage() {
       chatInitSentRef.current = false;
     }
   }, [activeTab]);
-
-  const browserEnabledMutation = useMutation({
-    mutationFn: (enabled: boolean) => setInstanceBrowserEnabled(instanceId, enabled),
-    onSuccess: () => {
-      qc.invalidateQueries({ queryKey: ["instances", instanceId] });
-      qc.invalidateQueries({ queryKey: ["instances"] });
-    },
-    onError: (err: unknown) => {
-      const axiosMsg = (err as any)?.response?.data?.error;
-      const message = axiosMsg ?? (err instanceof Error ? err.message : "Unknown error");
-      toast.custom(
-        createElement(AppToast, { title: "Failed to update browser setting", description: message, status: "error", toastId: "browser-enabled" }),
-        { id: "browser-enabled", duration: 5000 },
-      );
-    },
-  });
 
   // Builtin memory settings — fetched lazily on the settings tab.
   // NOTE: hooks must stay above the early returns below (see commit 0c1a9ab).
@@ -310,6 +271,34 @@ export default function AgentDetailPage() {
     },
     onError: (err: unknown) => errorToast("Failed to save context engine settings", err),
   });
+  // The page isn't remounted when only the :id route param changes (e.g. the
+  // full-screen chat agent switcher), so drop any per-agent edit state.
+  const prevInstanceIdRef = useRef(instanceId);
+  useEffect(() => {
+    if (prevInstanceIdRef.current === instanceId) return;
+    prevInstanceIdRef.current = instanceId;
+    setEditedConfig(null);
+    setConfigParseError(null);
+    setTroubleshootOpen(false);
+    setEventsOpen(false);
+    setEditingTimezone(false);
+    setEditingUserAgent(false);
+    setEditingProxy(false);
+    setEditingDisplayName(false);
+    setEditingTeam(false);
+    setEditingResources(false);
+    setEditingResolution(false);
+    setEditingGatewayProviders(false);
+    setInstanceProviderModalOpen(false);
+  }, [instanceId]);
+
+  // Switch the chat to another agent. Prefetch it first so the page's loading
+  // state never unmounts the chat container — that keeps full screen on.
+  const handleSwitchAgent = async (id: number) => {
+    if (id === instanceId) return;
+    await qc.ensureQueryData({ queryKey: ["instances", id], queryFn: () => fetchInstance(id) });
+    navigate(`/instances/${id}#chat`);
+  };
 
   if (isLoading) {
     return <div className="text-center py-12 text-gray-500">Loading...</div>;
@@ -325,7 +314,10 @@ export default function AgentDetailPage() {
 
   const currentConfig = editedConfig ?? configData?.config ?? "{}";
 
-  const handleSaveConfig = () => {
+  const handleSaveConfig = async () => {
+    const parseError = await validateConfig(currentConfig, configData?.language);
+    setConfigParseError(parseError);
+    if (parseError) return;
     const toastId = "config-save";
     toast.custom(
       createElement(AppToast, { title: "Saving...", status: "loading", toastId }),
@@ -336,15 +328,16 @@ export default function AgentDetailPage() {
       {
         onSuccess: () => {
           setEditedConfig(null);
+          setConfigParseError(null);
           toast.custom(
-            createElement(AppToast, { title: "OpenClaw settings saved", status: "success", toastId }),
+            createElement(AppToast, { title: "Agent settings saved", status: "success", toastId }),
             { id: toastId, duration: 3000 },
           );
         },
         onError: (err: unknown) => {
           const axiosMsg = (err as any)?.response?.data?.error ?? (err as any)?.response?.data?.detail;
           const message = axiosMsg ?? (err instanceof Error ? err.message : "Unknown error");
-          const hint = "Fix the JSON syntax in the editor and try again.";
+          const hint = "Fix the config in the editor and try again.";
           toast.custom(
             createElement(AppToast, { title: "Failed to save settings", description: `${message} — ${hint}`, status: "error", toastId }),
             { id: toastId, duration: 5000 },
@@ -356,6 +349,7 @@ export default function AgentDetailPage() {
 
   const handleResetConfig = () => {
     setEditedConfig(null);
+    setConfigParseError(null);
   };
 
   const handleSaveTimezone = () => {
@@ -379,6 +373,19 @@ export default function AgentDetailPage() {
         onSuccess: () => {
           setEditingUserAgent(false);
           setPendingUserAgent(null);
+        },
+      },
+    );
+  };
+
+  const handleSaveProxy = () => {
+    const payload: InstanceUpdatePayload = { proxy_mode: pendingProxyMode };
+    if (pendingProxyMode === "custom") payload.proxy_url = pendingProxyUrl.trim();
+    updateMutation.mutate(
+      { id: instanceId, payload },
+      {
+        onSuccess: () => {
+          setEditingProxy(false);
         },
       },
     );
@@ -604,7 +611,7 @@ export default function AgentDetailPage() {
           setPendingDefaultModel("");
           toast.custom(
             createElement(AppToast, {
-              title: "Gateway providers saved",
+              title: "Providers saved",
               description: "Instance is being configured in the background.",
               status: "success",
               toastId,
@@ -629,11 +636,15 @@ export default function AgentDetailPage() {
     );
   };
 
+  // The Config tab is hidden when the agent type declares no config
+  // capability (agent_capabilities is only present on the detail response;
+  // undefined means "unknown" and keeps the tab visible).
+  const hasConfigCapability = instance.agent_capabilities?.config !== false;
   const tabs: { key: Tab; label: string }[] = [
     { key: "chat", label: "Chat" },
     { key: "terminal", label: "Terminal" },
     { key: "files", label: "Files" },
-    { key: "config", label: "Config" },
+    ...(hasConfigCapability ? [{ key: "config", label: "Config" } as { key: Tab; label: string }] : []),
     { key: "logs", label: "Logs" },
     { key: "settings", label: "Settings" },
   ];
@@ -645,6 +656,11 @@ export default function AgentDetailPage() {
       )}
       <div className="flex items-center justify-between mb-6">
         <div className="flex items-center gap-3">
+          <AgentTypeIcon
+            agentType={instance.agent_type}
+            title={instance.agent_display_name || instance.agent_type}
+            className="w-6 h-6"
+          />
           <h1 className="text-xl font-semibold text-gray-900">
             {instance.display_name}
           </h1>
@@ -803,33 +819,6 @@ export default function AgentDetailPage() {
                 </dd>
               </div>
 
-              {/* Browser enable/disable — hard gate for the on-demand browser pod */}
-              {!instance.is_legacy_embedded && (
-                <div>
-                  <dt className="text-xs text-gray-500">Browser</dt>
-                  <dd className="text-sm text-gray-900 mt-0.5">
-                    {browserDisabled ? "Disabled" : "Enabled"}
-                    <button
-                      type="button"
-                      onClick={() => browserEnabledMutation.mutate(browserDisabled)}
-                      disabled={browserEnabledMutation.isPending}
-                      className="ml-2 text-xs text-blue-600 hover:text-blue-800 disabled:opacity-50 disabled:cursor-not-allowed"
-                    >
-                      {browserEnabledMutation.isPending
-                        ? "Saving..."
-                        : browserDisabled
-                          ? "Enable"
-                          : "Disable"}
-                    </button>
-                    {browserDisabled && (
-                      <span className="block text-xs text-gray-500 mt-0.5">
-                        No browser pod is created for this agent.
-                      </span>
-                    )}
-                  </dd>
-                </div>
-              )}
-
               {/* Created / Updated */}
               <div>
                 <dt className="text-xs text-gray-500">Created</dt>
@@ -922,6 +911,45 @@ export default function AgentDetailPage() {
                   <dd className="text-sm text-gray-900 mt-0.5">
                     {instance.has_user_agent_override ? instance.user_agent : "Default"}
                     <button type="button" onClick={() => { setPendingUserAgent(instance.user_agent ?? ""); setEditingUserAgent(true); }} className="ml-2 text-xs text-blue-600 hover:text-blue-800">Edit</button>
+                  </dd>
+                )}
+              </div>
+
+              {/* Proxy — editable by all, single column */}
+              <div>
+                <dt className="text-xs text-gray-500">Proxy</dt>
+                {editingProxy ? (
+                  <dd className="mt-0.5">
+                    <div className="flex gap-2">
+                      <select
+                        value={pendingProxyMode}
+                        onChange={(e) => setPendingProxyMode(e.target.value as ProxyMode)}
+                        className="text-sm border border-gray-300 rounded-md px-2 py-1.5 focus:outline-none focus:ring-2 focus:ring-blue-500 shrink-0"
+                      >
+                        <option value="inherit">Default</option>
+                        <option value="custom">Custom</option>
+                        <option value="off">Off</option>
+                      </select>
+                      {pendingProxyMode === "custom" && (
+                        <EditInput
+                          type="text"
+                          value={pendingProxyUrl}
+                          onChange={(e) => setPendingProxyUrl(e.target.value)}
+                          onSave={handleSaveProxy}
+                          onCancel={() => setEditingProxy(false)}
+                          placeholder="http://user:pass@proxy.example.com:8080"
+                          className="flex-1 min-w-0 text-sm font-mono border border-gray-300 rounded-md px-3 py-1.5 focus:outline-none focus:ring-2 focus:ring-blue-500"
+                        />
+                      )}
+                      <button onClick={handleSaveProxy} disabled={updateMutation.isPending || (pendingProxyMode === "custom" && !pendingProxyUrl.trim())} className="px-3 py-1.5 text-xs font-medium text-white bg-blue-600 rounded-md hover:bg-blue-700 disabled:opacity-50 disabled:cursor-not-allowed shrink-0">{updateMutation.isPending ? "Saving..." : "Save"}</button>
+                      <button type="button" onClick={() => setEditingProxy(false)} className="text-xs text-blue-600 hover:text-blue-800 shrink-0">Cancel</button>
+                    </div>
+                    <p className="text-xs text-gray-400 mt-1">Routes the browser and outbound HTTP through a proxy (http, https or socks5). Default = global setting. Restarts the agent.</p>
+                  </dd>
+                ) : (
+                  <dd className="text-sm text-gray-900 mt-0.5">
+                    {instance.proxy_mode === "custom" ? <span className="font-mono">{instance.proxy_url}</span> : instance.proxy_mode === "off" ? "Off" : "Default"}
+                    <button type="button" onClick={() => { setPendingProxyMode(instance.proxy_mode ?? "inherit"); setPendingProxyUrl(instance.proxy_url ?? ""); setEditingProxy(true); }} className="ml-2 text-xs text-blue-600 hover:text-blue-800">Edit</button>
                   </dd>
                 )}
               </div>
@@ -1272,7 +1300,7 @@ export default function AgentDetailPage() {
             </div>
           )}
 
-          {/* LLM Gateway Providers (admin only) */}
+          {/* LLM proxy providers (admin only) */}
           {isAdmin && (
             <div className="bg-white rounded-lg border border-gray-200 p-6">
               <div className="flex items-center justify-between mb-4">
@@ -1464,6 +1492,15 @@ export default function AgentDetailPage() {
               </div>
             </div>
           )}
+          {/* Virtual WebAuthn authenticator + stored passkeys (per-instance) */}
+          <VirtualAuthenticatorSection
+            instanceId={instanceId}
+            value={instance.virtual_authenticator ?? ""}
+            isLegacy={!!instance.is_legacy_embedded}
+          />
+
+          {/* Composio connections (per-instance) */}
+          <ConnectionsSection instanceId={instanceId} />
 
           {/* Webhook (per-instance) — admins and team managers */}
           <WebhookSection instanceId={instanceId} />
@@ -1526,71 +1563,13 @@ export default function AgentDetailPage() {
           style={activeTab !== "chat" ? { display: "none" } : undefined}
         >
           {instance.status === "running" ? (
-            <>
-              {/* Fullscreen / New Window bar */}
-              <div className="flex items-center justify-end gap-2 px-3 py-1 bg-gray-800 border-b border-gray-700">
-                <button
-                  onClick={() => {
-                    const popup = window.open(`/instances/${instanceId}/chat`, "_blank");
-                    if (popup) {
-                      const handler = (e: MessageEvent) => {
-                        if (e.source === popup && e.data?.type === "chat-history-request" && e.data?.instanceId === instanceId) {
-                          popup.postMessage({ type: "chat-history", messages: chatHook.messages }, window.location.origin);
-                          window.removeEventListener("message", handler);
-                        }
-                      };
-                      window.addEventListener("message", handler);
-                    }
-                  }}
-                  className="flex items-center gap-1 px-1.5 py-1 text-xs text-gray-400 hover:text-white rounded"
-                  title="Open in new window"
-                >
-                  <ExternalLink size={14} /> New Window
-                </button>
-                <button
-                  onClick={() => {
-                    if (document.fullscreenElement) {
-                      document.exitFullscreen();
-                    } else {
-                      chatContainerRef.current?.requestFullscreen();
-                    }
-                  }}
-                  className="flex items-center gap-1 px-1.5 py-1 text-xs text-gray-400 hover:text-white rounded"
-                  title="Toggle fullscreen"
-                >
-                  <Maximize size={14} /> Full Screen
-                </button>
-              </div>
-              <div className="flex flex-1 min-h-0">
-                <div className={effectiveChatViewMode === "chat-browser" ? "w-[400px] flex-shrink-0 border-r border-gray-700 relative" : "flex-1 relative"}>
-                  <ChatPanel
-                    messages={chatHook.messages}
-                    connectionState={chatHook.connectionState}
-                    thinkingLabel={chatHook.thinkingLabel}
-                    onSend={chatHook.sendMessage}
-                    onStop={chatHook.stopResponse}
-                    onNewChat={chatHook.newChat}
-                    onReconnect={chatHook.reconnect}
-                    viewMode={effectiveChatViewMode}
-                    onViewModeChange={browserDisabled ? undefined : setChatViewMode}
-                  />
-                </div>
-                {effectiveChatViewMode === "chat-browser" && (
-                  <div className="flex-1 min-w-0 relative">
-                    <VncPanel
-                      instanceId={instanceId}
-                      connectionState={desktopHook.connectionState}
-                      containerRef={desktopHook.containerRef}
-                      reconnect={desktopHook.reconnect}
-                      copyFromRemote={desktopHook.copyFromRemote}
-                      pasteToRemote={desktopHook.pasteToRemote}
-                      showNewWindow={false}
-                      showFullscreen={false}
-                    />
-                  </div>
-                )}
-              </div>
-            </>
+            <AgentChatWorkspace
+              key={instanceId}
+              instance={instance}
+              switcherMode="fullscreen"
+              onSwitchAgent={handleSwitchAgent}
+              fullscreenRef={chatContainerRef}
+            />
           ) : (
             <TabPlaceholder message="Agent must be running to use Chat." />
           )}
@@ -1631,7 +1610,7 @@ export default function AgentDetailPage() {
         </div>
       )}
 
-      {activeTab === "config" && (
+      {activeTab === "config" && hasConfigCapability && (
         <div className="flex flex-col gap-4 h-[calc(100vh-142px)] min-h-[400px]">
           {instance.status !== "running" ? (
             <TabPlaceholder message="Agent must be running to edit config." />
@@ -1640,14 +1619,23 @@ export default function AgentDetailPage() {
               <div className="bg-white rounded-lg border border-gray-200 overflow-hidden flex-1 min-h-0">
                 <MonacoConfigEditor
                   value={currentConfig}
-                  onChange={(v) => setEditedConfig(v ?? "{}")}
+                  onChange={(v) => {
+                    setEditedConfig(v ?? "{}");
+                    setConfigParseError(null);
+                  }}
                   height="100%"
+                  language={configData?.language || "json"}
                 />
               </div>
+              {configParseError && (
+                <p className="text-xs text-red-600 whitespace-pre-wrap font-mono shrink-0 max-h-32 overflow-auto">
+                  {configParseError}
+                </p>
+              )}
               <div className="flex items-center shrink-0">
                 <div className="flex items-center gap-2 text-sm text-amber-700">
                   <AlertTriangle size={16} className="shrink-0" />
-                  Saving will restart the openclaw-gateway service.
+                  Saving will restart the agent service.
                 </div>
                 <div className="ml-auto flex gap-3">
                   <button

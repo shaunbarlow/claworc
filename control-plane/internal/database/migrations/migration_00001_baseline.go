@@ -47,7 +47,7 @@ func AutoMigrateAll(gdb interface {
 		&models.WebAuthnCredential{},
 		&models.UserSSHKey{},
 		&models.LLMProvider{},
-		&models.LLMGatewayKey{},
+		&models.LLMProxyKey{},
 		&models.Skill{},
 		&models.Backup{},
 		&models.BackupSchedule{},
@@ -58,11 +58,14 @@ func AutoMigrateAll(gdb interface {
 		&models.KanbanArtifact{},
 		&models.InstanceSoul{},
 		&models.BrowserSession{},
+		&models.BrowserPasskey{},
 		&models.Team{},
 		&models.TeamMember{},
 		&models.TeamProvider{},
 		&models.WebhookApiKey{},
 		&models.WebhookLog{},
 		&models.SharedSecretSet{},
+		&models.ComposioConnection{},
+		&models.ComposioAuthConfig{},
 	)
 }
