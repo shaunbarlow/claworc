@@ -12,7 +12,7 @@
 #   3. back up every agent database on the volume
 #   4. run `openclaw doctor --fix --non-interactive` as claworc
 #   5. bring the gateway back and wait for "[gateway] ready"
-#   6. on any failure, restore the backups and bring the gateway back up
+#   6. if doctor fails before migrating, restore the backups and restart
 #
 # Usage: scripts/recover-agent-schema.sh <container> [--force]
 #   --force  run even if no schema mismatch was found in the recent log
@@ -50,7 +50,8 @@ if [ "$FORCE" != "--force" ]; then
     fi
 fi
 log "schema mismatch detected on $CONTAINER; current schema versions:"
-schema_versions
+BEFORE="$(schema_versions)"
+echo "$BEFORE"
 
 # 2. Stop the gateway and wait until s6 reports it down.
 log "stopping svc-openclaw"
@@ -83,9 +84,21 @@ restore_and_restart() {
 # 4. Migrate.
 log "running openclaw doctor --fix --non-interactive"
 if ! cx_oc "openclaw doctor --fix --non-interactive 2>&1 | grep -v '^No change\$' | tail -60"; then
-    log "doctor failed"
-    restore_and_restart
-    exit 1
+    # Doctor can fail in a later step (e.g. plugin repair) after the schema
+    # migration already succeeded, or be killed because the container was
+    # recreated. Only roll back when the databases were not migrated;
+    # restoring old-schema files over migrated ones just undoes good work.
+    if ! AFTER="$(schema_versions)"; then
+        log "doctor failed and the container is unreachable; leaving volume untouched, backup at $BACKUP"
+        exit 1
+    fi
+    if [ "$AFTER" = "$BEFORE" ]; then
+        log "doctor failed before migrating"
+        restore_and_restart
+        exit 1
+    fi
+    log "doctor exited non-zero after migrating; keeping migrated databases:"
+    echo "$AFTER"
 fi
 log "schema versions after doctor:"
 schema_versions
@@ -104,9 +117,10 @@ while [ $SECONDS -lt $deadline ]; do
     if grep -q 'Gateway failed to start' <<<"$new"; then
         log "gateway still failing after migration:"
         grep 'Gateway failed to start' <<<"$new" | tail -1
-        # 6. Roll back so the volume is left exactly as we found it.
-        cx "$S6/s6-svc -d $SVC && $S6/s6-svwait -D -t 60000 $SVC" || true
-        restore_and_restart
+        # 6. Leave the migrated databases in place: restoring the old schema
+        # cannot make an upgraded OpenClaw start. The backup stays for manual
+        # rollback.
+        log "backup at $BACKUP"
         exit 1
     fi
     sleep 5
