@@ -146,6 +146,15 @@ func ensureOpenbaoInitialized(ctx context.Context, mgr *openbaoprov.Manager) err
 	unsealKeyRaw, _ := database.GetSetting("openbao_unseal_key")
 
 	if !status.Initialized {
+		// Never initialize over stored keys: OpenBao reporting itself
+		// uninitialized while claworc holds a root token/unseal key means its
+		// storage is missing or unmigrated (e.g. raft storage before the
+		// one-time file->raft migration), not that this is a fresh install.
+		// Re-initializing would overwrite the only copy of the keys that
+		// unseal the existing data.
+		if rootTokenRaw != "" || unsealKeyRaw != "" {
+			return fmt.Errorf("openbao reports uninitialized but claworc has stored keys -- refusing to re-initialize; check openbao storage (file->raft migration?)")
+		}
 		initResp, err := bootstrap.Init(ctx)
 		if err != nil {
 			return fmt.Errorf("init: %w", err)
