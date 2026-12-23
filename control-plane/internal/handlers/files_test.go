@@ -56,13 +56,13 @@ func (fs *fileTestFS) handleExec(cmd string) (stdout string, exitCode int) {
 
 	switch {
 	case strings.HasPrefix(cmd, "ls -la --color=never "):
-		path := fileExtractShellArg(cmd, "ls -la --color=never ")
+		path := fileExtractUtilityArg(cmd, "ls -la --color=never ")
 		return fs.handleLs(path)
 	case strings.HasPrefix(cmd, "cat "):
-		path := fileExtractShellArg(cmd, "cat ")
+		path := fileExtractUtilityArg(cmd, "cat ")
 		return fs.handleCat(path)
 	case strings.HasPrefix(cmd, "mkdir -p "):
-		path := fileExtractShellArg(cmd, "mkdir -p ")
+		path := fileExtractUtilityArg(cmd, "mkdir -p ")
 		return fs.handleMkdir(path)
 	case strings.HasPrefix(cmd, "> "):
 		path := fileExtractShellArg(cmd, "> ")
@@ -138,6 +138,33 @@ func (fs *fileTestFS) handleBase64Append(cmd string) (string, int) {
 
 	fs.files[path] = append(fs.files[path], decoded...)
 	return "", 0
+}
+
+// fileExtractUtilityArg skips an unquoted end-of-options marker, which is not
+// part of the operand. A quoted '--' remains a literal filename.
+func fileExtractUtilityArg(cmd, prefix string) string {
+	rest := strings.TrimSpace(strings.TrimPrefix(cmd, prefix))
+	if strings.HasPrefix(rest, "-- ") {
+		rest = strings.TrimSpace(rest[len("-- "):])
+	}
+	return fileExtractQuotedArg(rest)
+}
+
+func TestFileExtractUtilityArg(t *testing.T) {
+	for _, tc := range []struct {
+		name, cmd, want string
+	}{
+		{"terminator", "cat -- '-leading name'", "-leading name"},
+		{"no terminator", "cat '/root/hello.txt'", "/root/hello.txt"},
+		{"quoted marker is operand", "cat '--'", "--"},
+		{"escaped quote", "cat -- 'a'\\''b'", "a'b"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := fileExtractUtilityArg(tc.cmd, "cat "); got != tc.want {
+				t.Errorf("got %q, want %q", got, tc.want)
+			}
+		})
+	}
 }
 
 func fileExtractShellArg(cmd, prefix string) string {

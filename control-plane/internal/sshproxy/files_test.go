@@ -14,9 +14,10 @@ import (
 
 // testFS simulates a simple in-memory filesystem for the test SSH server.
 type testFS struct {
-	mu    sync.Mutex
-	files map[string][]byte // path → content
-	dirs  map[string]bool   // path → exists
+	mu       sync.Mutex
+	files    map[string][]byte // path → content
+	dirs     map[string]bool   // path → exists
+	commands []string
 }
 
 func newTestFS() *testFS {
@@ -37,15 +38,15 @@ func newTestFS() *testFS {
 func newRichTestFS() *testFS {
 	return &testFS{
 		files: map[string][]byte{
-			"/root/hello.txt":           []byte("hello world"),
-			"/root/binary":              {0x00, 0x01, 0x02, 0xFF},
-			"/root/config.json":         []byte(`{"key": "value", "nested": {"a": 1}}`),
-			"/root/multiline.txt":       []byte("line1\nline2\nline3\n"),
-			"/root/unicode.txt":         []byte("café résumé naïve ñ 日本語"),
-			"/tmp/scratch.log":          []byte("temporary data"),
-			"/etc/hostname":             []byte("test-agent"),
-			"/etc/os-release":           []byte("PRETTY_NAME=\"Ubuntu 24.04\"\nID=ubuntu\n"),
-			"/root/subdir/nested.txt":   []byte("nested file"),
+			"/root/hello.txt":             []byte("hello world"),
+			"/root/binary":                {0x00, 0x01, 0x02, 0xFF},
+			"/root/config.json":           []byte(`{"key": "value", "nested": {"a": 1}}`),
+			"/root/multiline.txt":         []byte("line1\nline2\nline3\n"),
+			"/root/unicode.txt":           []byte("café résumé naïve ñ 日本語"),
+			"/tmp/scratch.log":            []byte("temporary data"),
+			"/etc/hostname":               []byte("test-agent"),
+			"/etc/os-release":             []byte("PRETTY_NAME=\"Ubuntu 24.04\"\nID=ubuntu\n"),
+			"/root/subdir/nested.txt":     []byte("nested file"),
 			"/root/special chars/a b.txt": []byte("file with spaces"),
 		},
 		dirs: map[string]bool{
@@ -63,6 +64,8 @@ func (fs *testFS) handleExec(cmd string) (stdout string, exitCode int) {
 	fs.mu.Lock()
 	defer fs.mu.Unlock()
 
+	fs.commands = append(fs.commands, cmd)
+
 	// Unwrap su claworc -c '...' prefix added by sshproxy.suClaworc.
 	const suPrefix = "su claworc -c "
 	if strings.HasPrefix(cmd, suPrefix) {
@@ -71,16 +74,16 @@ func (fs *testFS) handleExec(cmd string) (stdout string, exitCode int) {
 
 	// Parse the command
 	switch {
-	case strings.HasPrefix(cmd, "ls -la --color=never "):
-		path := extractShellArg(cmd, "ls -la --color=never ")
+	case strings.HasPrefix(cmd, "ls -la --color=never -- "):
+		path := extractShellArg(cmd, "ls -la --color=never -- ")
 		return fs.handleLs(path)
 
-	case strings.HasPrefix(cmd, "cat "):
-		path := extractShellArg(cmd, "cat ")
+	case strings.HasPrefix(cmd, "cat -- "):
+		path := extractShellArg(cmd, "cat -- ")
 		return fs.handleCat(path)
 
-	case strings.HasPrefix(cmd, "mkdir -p "):
-		path := extractShellArg(cmd, "mkdir -p ")
+	case strings.HasPrefix(cmd, "mkdir -p -- "):
+		path := extractShellArg(cmd, "mkdir -p -- ")
 		return fs.handleMkdir(path)
 
 	case strings.HasPrefix(cmd, "> "):
@@ -384,7 +387,7 @@ func TestExecuteCommand_Success(t *testing.T) {
 	client, cleanup := newTestClient(t, fs)
 	defer cleanup()
 
-	stdout, stderr, exitCode, err := executeCommand(client, "ls -la --color=never '/root'")
+	stdout, stderr, exitCode, err := executeCommand(client, "ls -la --color=never -- '/root'")
 	if err != nil {
 		t.Fatalf("executeCommand error: %v", err)
 	}
@@ -633,7 +636,7 @@ func TestCreateDirectory_AlreadyExists(t *testing.T) {
 	client, cleanup := newTestClient(t, fs)
 	defer cleanup()
 
-	// /root already exists, mkdir -p should succeed
+	// /root already exists, mkdir -p -- should succeed
 	err := CreateDirectory(client, "/root")
 	if err != nil {
 		t.Fatalf("CreateDirectory error: %v", err)

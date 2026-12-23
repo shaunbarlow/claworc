@@ -19,6 +19,8 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	"github.com/gluk-w/claworc/control-plane/internal/utils"
 )
 
 // maxDetailedTools bounds how many tools get a full section when Composio has no
@@ -228,11 +230,11 @@ func GenerateConnectionSkill(ctx context.Context, client *ComposioClient, toolki
 func splitToolkitTools(ctx context.Context, client *ComposioClient, toolkitSlug string) (detailed, index []ToolInfo) {
 	important, err := client.ListToolkitTools(ctx, toolkitSlug, true)
 	if err != nil {
-		log.Printf("[connections] listing important tools for %s failed: %v", toolkitSlug, err)
+		log.Printf("[connections] listing important tools for %s failed: %s", utils.SanitizeForLog(toolkitSlug), utils.SanitizeForLog(err.Error()))
 	}
 	all, err := client.ListToolkitTools(ctx, toolkitSlug, false)
 	if err != nil {
-		log.Printf("[connections] listing tools for %s failed: %v", toolkitSlug, err)
+		log.Printf("[connections] listing tools for %s failed: %s", utils.SanitizeForLog(toolkitSlug), utils.SanitizeForLog(err.Error()))
 	}
 
 	detailed = important

@@ -939,7 +939,7 @@ func restartInstanceAsyncWithToast(inst database.Instance, userID uint, title, m
 			// image: re-probe the agent afterwards.
 			defer invalidateAgentCaches(inst.ID)
 			if err := orch.RestartInstance(ctx, inst.Name, params); err != nil {
-				log.Printf("Failed to restart instance %d: %v", inst.ID, err)
+				log.Printf("Failed to restart instance %d: %s", inst.ID, utils.SanitizeForLog(err.Error()))
 				setStatusMessage(inst.ID, fmt.Sprintf("Failed: %v", err))
 				database.DB.Model(&database.Instance{}).Where("id = ?", inst.ID).Updates(map[string]interface{}{
 					"status":     "error",

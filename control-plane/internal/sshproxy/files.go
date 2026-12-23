@@ -53,7 +53,9 @@ func executeCommand(client *ssh.Client, cmd string) (stdout, stderr string, exit
 	return outBuf.String(), errBuf.String(), 0, nil
 }
 
-// RunCommand is the exported equivalent of executeCommand for use outside this package.
+// RunCommand executes a complete shell command; callers must quote each untrusted
+// argument and guard against option injection according to the invoked program.
+// It is the exported equivalent of executeCommand for use outside this package.
 func RunCommand(client *ssh.Client, cmd string) (stdout, stderr string, exitCode int, err error) {
 	return executeCommand(client, cmd)
 }
@@ -186,7 +188,7 @@ func sanitizePath(p string) string {
 func ListDirectory(client *ssh.Client, path string) ([]FileEntry, error) {
 	start := time.Now()
 	path = sanitizePath(path)
-	stdout, stderr, exitCode, err := executeCommand(client, suClaworc(fmt.Sprintf("ls -la --color=never %s", shellQuote(path))))
+	stdout, stderr, exitCode, err := executeCommand(client, suClaworc(fmt.Sprintf("ls -la --color=never -- %s", shellQuote(path))))
 	if err != nil {
 		return nil, fmt.Errorf("list directory: %w", err)
 	}
@@ -201,7 +203,11 @@ func ListDirectory(client *ssh.Client, path string) ([]FileEntry, error) {
 func ReadFile(client *ssh.Client, path string) ([]byte, error) {
 	start := time.Now()
 	path = sanitizePath(path)
-	stdout, stderr, exitCode, err := executeCommand(client, suClaworc(fmt.Sprintf("cat %s", shellQuote(path))))
+	// cat treats a lone dash as stdin even after --.
+	if path == "-" {
+		path = "./-"
+	}
+	stdout, stderr, exitCode, err := executeCommand(client, suClaworc(fmt.Sprintf("cat -- %s", shellQuote(path))))
 	if err != nil {
 		return nil, fmt.Errorf("read file: %w", err)
 	}
@@ -258,7 +264,7 @@ func EnsureParentDir(client *ssh.Client, filePath string) error {
 	if dir == "." || dir == "/" {
 		return nil
 	}
-	_, stderr, exitCode, err := executeCommand(client, suClaworc(fmt.Sprintf("mkdir -p %s", shellQuote(dir))))
+	_, stderr, exitCode, err := executeCommand(client, suClaworc(fmt.Sprintf("mkdir -p -- %s", shellQuote(dir))))
 	if err != nil {
 		return fmt.Errorf("ensure parent dir: %w", err)
 	}
@@ -272,7 +278,7 @@ func EnsureParentDir(client *ssh.Client, filePath string) error {
 func CreateDirectory(client *ssh.Client, path string) error {
 	start := time.Now()
 	path = sanitizePath(path)
-	_, stderr, exitCode, err := executeCommand(client, suClaworc(fmt.Sprintf("mkdir -p %s", shellQuote(path))))
+	_, stderr, exitCode, err := executeCommand(client, suClaworc(fmt.Sprintf("mkdir -p -- %s", shellQuote(path))))
 	if err != nil {
 		return fmt.Errorf("create directory: %w", err)
 	}
@@ -287,7 +293,7 @@ func CreateDirectory(client *ssh.Client, path string) error {
 func DeletePath(client *ssh.Client, path string) error {
 	start := time.Now()
 	path = sanitizePath(path)
-	_, stderr, exitCode, err := executeCommand(client, suClaworc(fmt.Sprintf("rm -rf %s", shellQuote(path))))
+	_, stderr, exitCode, err := executeCommand(client, suClaworc(fmt.Sprintf("rm -rf -- %s", shellQuote(path))))
 	if err != nil {
 		return fmt.Errorf("delete path: %w", err)
 	}
@@ -303,7 +309,7 @@ func RenamePath(client *ssh.Client, oldPath, newPath string) error {
 	start := time.Now()
 	oldPath = sanitizePath(oldPath)
 	newPath = sanitizePath(newPath)
-	_, stderr, exitCode, err := executeCommand(client, suClaworc(fmt.Sprintf("mv %s %s", shellQuote(oldPath), shellQuote(newPath))))
+	_, stderr, exitCode, err := executeCommand(client, suClaworc(fmt.Sprintf("mv -- %s %s", shellQuote(oldPath), shellQuote(newPath))))
 	if err != nil {
 		return fmt.Errorf("rename path: %w", err)
 	}
@@ -319,7 +325,7 @@ func CopyPath(client *ssh.Client, srcPath, dstPath string) error {
 	start := time.Now()
 	srcPath = sanitizePath(srcPath)
 	dstPath = sanitizePath(dstPath)
-	_, stderr, exitCode, err := executeCommand(client, suClaworc(fmt.Sprintf("cp -r %s %s", shellQuote(srcPath), shellQuote(dstPath))))
+	_, stderr, exitCode, err := executeCommand(client, suClaworc(fmt.Sprintf("cp -r -- %s %s", shellQuote(srcPath), shellQuote(dstPath))))
 	if err != nil {
 		return fmt.Errorf("copy path: %w", err)
 	}
@@ -336,6 +342,11 @@ func SearchFiles(client *ssh.Client, dir, query string) ([]FileEntry, error) {
 	start := time.Now()
 	dir = sanitizePath(dir)
 	query = sanitizePath(query)
+	// GNU find does not reliably support -- before starting points. Prefix
+	// ambiguous relative paths so they cannot be parsed as find expressions.
+	if strings.HasPrefix(dir, "-") || strings.HasPrefix(dir, "!") || strings.HasPrefix(dir, "(") {
+		dir = "./" + dir
+	}
 	// -not -path "*/\.*" excludes hidden files/dirs; head -200 caps results.
 	cmd := suClaworc(fmt.Sprintf("find %s -iname %s -not -path '*/\\.*' 2>/dev/null | head -200", shellQuote(dir), shellQuote("*"+query+"*")))
 	stdout, stderr, exitCode, err := executeCommand(client, cmd)
@@ -353,7 +364,7 @@ func SearchFiles(client *ssh.Client, dir, query string) ([]FileEntry, error) {
 			continue
 		}
 		// Use stat to determine type
-		statOut, _, statCode, statErr := executeCommand(client, suClaworc(fmt.Sprintf("stat -c '%%F' %s 2>/dev/null", shellQuote(line))))
+		statOut, _, statCode, statErr := executeCommand(client, suClaworc(fmt.Sprintf("stat -c '%%F' -- %s 2>/dev/null", shellQuote(line))))
 		entryType := "file"
 		if statErr == nil && statCode == 0 {
 			if strings.Contains(strings.TrimSpace(statOut), "directory") {

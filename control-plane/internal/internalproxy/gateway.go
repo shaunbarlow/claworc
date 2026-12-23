@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime"
 	"net/http"
 	"net/url"
 	"os"
@@ -202,11 +203,14 @@ func buildUpstreamRequest(ctx context.Context, method, targetURL string, body []
 		return nil, err
 	}
 	skip := map[string]bool{
-		"authorization":   true,
-		"x-api-key":       true,
-		"x-goog-api-key":  true,
-		"host":            true,
-		"accept-encoding": true, // let Go's http.Client manage compression so resp.Body is always plain text
+		"authorization":       true,
+		"x-api-key":           true,
+		"x-goog-api-key":      true,
+		"host":                true,
+		"cookie":              true, // never forward browser credentials
+		"cookie2":             true,
+		"proxy-authorization": true,
+		"accept-encoding":     true, // let Go's http.Client manage compression so resp.Body is always plain text
 	}
 	for k, vs := range origHeaders {
 		if skip[strings.ToLower(k)] {
@@ -239,6 +243,7 @@ func calculateCost(models []database.ProviderModel, modelID string, inputTokens,
 // handleProxy is the single handler for all gateway requests.
 func handleProxy(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 
 	instanceID, providerID, providerKey, baseURL, mat, apiType, providerModels, err := authAndResolve(r)
 	if err != nil {
@@ -258,7 +263,7 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 	// Read request body
 	body, err := io.ReadAll(r.Body)
 	if err != nil {
-		http.Error(w, `{"error":{"message":"failed to read request body"}}`, http.StatusBadRequest)
+		writeProxyError(w, http.StatusBadRequest, "failed to read request body")
 		return
 	}
 
@@ -286,20 +291,44 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 	// be incomplete and token counts would be recorded as 0.
 	upstreamReq, err := buildUpstreamRequest(context.Background(), r.Method, targetURL, body, r.Header, mat, at)
 	if err != nil {
-		http.Error(w, `{"error":{"message":"failed to build upstream request"}}`, http.StatusInternalServerError)
+		writeProxyError(w, http.StatusInternalServerError, "failed to build upstream request")
 		return
 	}
 
-	client := &http.Client{Timeout: 300 * time.Second}
+	// Redirects can cross origins and net/http does not treat provider-specific
+	// API key headers as sensitive. Never send provider credentials to a
+	// redirect target (including on same-host scheme or port changes).
+	client := &http.Client{Timeout: 300 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error {
+		return http.ErrUseLastResponse
+	}}
 	resp, err := client.Do(upstreamReq)
 	if err != nil {
 		latencyMs := time.Since(start).Milliseconds()
-		http.Error(w, `{"error":{"message":"upstream request failed"}}`, http.StatusBadGateway)
+		writeProxyError(w, http.StatusBadGateway, "upstream request failed")
 		logRequest(instanceID, providerID, reqBody.Model, 0, 0, 0, 0, http.StatusBadGateway, latencyMs, err.Error())
 		logLine(instanceID, providerKey, reqBody.Model, r.URL.Path, http.StatusBadGateway, latencyMs, 0, 0, 0, 0, err.Error())
 		return
 	}
 	defer resp.Body.Close()
+	if resp.StatusCode >= 300 && resp.StatusCode < 400 {
+		writeProxyError(w, http.StatusBadGateway, "upstream redirect refused")
+		latencyMs := time.Since(start).Milliseconds()
+		logRequest(instanceID, providerID, reqBody.Model, 0, 0, 0, 0, http.StatusBadGateway, latencyMs, "upstream redirect refused")
+		logLine(instanceID, providerKey, reqBody.Model, r.URL.Path, http.StatusBadGateway, latencyMs, 0, 0, 0, 0, "upstream redirect refused")
+		return
+	}
+	// The default transport transparently decodes gzip when it requested it.
+	// Reject any remaining encoding rather than labeling encoded bytes as JSON
+	// or SSE. In particular, do this before writing headers or streaming data.
+	for _, encoding := range resp.Header.Values("Content-Encoding") {
+		if !strings.EqualFold(strings.TrimSpace(encoding), "identity") {
+			writeProxyError(w, http.StatusBadGateway, "unsupported upstream content encoding")
+			latencyMs := time.Since(start).Milliseconds()
+			logRequest(instanceID, providerID, reqBody.Model, 0, 0, 0, 0, http.StatusBadGateway, latencyMs, "unsupported upstream content encoding")
+			logLine(instanceID, providerKey, reqBody.Model, r.URL.Path, http.StatusBadGateway, latencyMs, 0, 0, 0, 0, "unsupported upstream content encoding")
+			return
+		}
+	}
 
 	// Copy response headers, skipping headers that could enable XSS or cache poisoning.
 	// Content-Type is overridden below with a validated safe value.
@@ -311,25 +340,26 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 	// non-streaming parser over an SSE body, which records 0 tokens and $0.00
 	// cost for every codex request, and also denies the client incremental
 	// delivery and the response.done event rewrite.
-	labelledSSE := strings.Contains(upstreamCT, "text/event-stream")
-	isStreaming := labelledSSE || apiType == APITypeOpenAICodexResponses
+	mediaType, _, _ := mime.ParseMediaType(upstreamCT)
+	labelledSSE := mediaType == "text/event-stream"
+	isStreaming := labelledSSE || (apiType == APITypeOpenAICodexResponses && resp.StatusCode < 400)
 	if isStreaming && !labelledSSE {
 		log.Printf("[gateway] treating unlabelled response as SSE api_type=%s content_type=%q",
 			safeLog(apiType), safeLog(upstreamCT))
 	}
-	skipHeaders := map[string]bool{
-		"content-type":           true, // overridden below with a safe allowlisted value
-		"x-content-type-options": true, // set explicitly below
-		"set-cookie":             true, // never forward upstream cookies to our clients
-	}
-	for k, vs := range resp.Header {
-		if skipHeaders[strings.ToLower(k)] {
-			continue
+	// Only propagate operational metadata. Arbitrary upstream headers can set
+	// cookies, redirect or refresh a browser, relax CORS, or alter framing and
+	// content decoding. Never let a provider control the gateway's origin.
+	for _, key := range []string{"X-Request-Id", "Request-Id", "Retry-After", "X-Ratelimit-Limit-Requests", "X-Ratelimit-Remaining-Requests", "X-Ratelimit-Reset-Requests", "X-Ratelimit-Limit-Tokens", "X-Ratelimit-Remaining-Tokens", "X-Ratelimit-Reset-Tokens",
+		"Anthropic-Ratelimit-Requests-Limit", "Anthropic-Ratelimit-Requests-Remaining", "Anthropic-Ratelimit-Requests-Reset",
+		"Anthropic-Ratelimit-Tokens-Limit", "Anthropic-Ratelimit-Tokens-Remaining", "Anthropic-Ratelimit-Tokens-Reset",
+		"Anthropic-Ratelimit-Input-Tokens-Limit", "Anthropic-Ratelimit-Input-Tokens-Remaining", "Anthropic-Ratelimit-Input-Tokens-Reset",
+		"Anthropic-Ratelimit-Output-Tokens-Limit", "Anthropic-Ratelimit-Output-Tokens-Remaining", "Anthropic-Ratelimit-Output-Tokens-Reset"} {
+		for _, value := range resp.Header.Values(key) {
+			w.Header().Add(key, value)
 		}
-		for _, v := range vs {
-			w.Header().Add(k, v)
-		}
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	// Enforce a safe Content-Type regardless of what the upstream returned.
 	// LLM APIs legitimately return only application/json or text/event-stream;
 	// forwarding text/html would allow a compromised upstream to inject HTML/JS
@@ -354,6 +384,14 @@ func handleProxy(w http.ResponseWriter, r *http.Request) {
 	latencyMs := time.Since(start).Milliseconds()
 	logRequest(instanceID, providerID, reqBody.Model, inputTokens, outputTokens, cachedInputTokens, costUSD, resp.StatusCode, latencyMs, errMsg)
 	logLine(instanceID, providerKey, reqBody.Model, r.URL.Path, resp.StatusCode, latencyMs, inputTokens, outputTokens, cachedInputTokens, costUSD, errMsg)
+}
+
+// writeProxyError emits fixed JSON errors without content sniffing.
+func writeProxyError(w http.ResponseWriter, status int, message string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]interface{}{"error": map[string]string{"message": message}})
 }
 
 // logResponseBody appends the raw upstream response body to the file specified by
@@ -400,7 +438,7 @@ func processResponse(w http.ResponseWriter, body io.Reader, isStreaming bool, at
 		if readErr != nil {
 			return
 		}
-		// Write the buffered response. Content-Type is already set from upstream headers.
+		// Write the buffered response with the gateway-enforced Content-Type.
 		w.Write(captured) //nolint:errcheck
 	}
 	logResponseBody(model, apiType, statusCode, captured)

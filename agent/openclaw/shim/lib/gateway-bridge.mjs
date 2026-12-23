@@ -30,7 +30,6 @@ import readline from "node:readline";
 import net from "node:net";
 import process from "node:process";
 
-const GATEWAY_PORT = Number(process.env.OPENCLAW_GATEWAY_PORT || 18789);
 const CONNECT_TIMEOUT_MS = 10_000;
 // Persistent gateway device identity (Ed25519), on the claworc volume so the
 // paired device survives restarts and image updates.
@@ -60,6 +59,20 @@ function die(code, msg) {
   if (msg) process.stderr.write(`${msg}\n`);
   process.exit(code);
 }
+
+// Only the port is configurable: both the TCP probe and WebSocket must stay
+// on literal IPv4 loopback. Reject malformed or unusable ports before dialing.
+function gatewayPort(value) {
+  if (value === undefined || value === "") return 18789;
+  if (!/^\d+$/.test(value)) die(EXIT_USAGE, "OPENCLAW_GATEWAY_PORT must be an integer from 1 to 65535");
+  const port = Number(value);
+  if (!Number.isSafeInteger(port) || port < 1 || port > 65535) {
+    die(EXIT_USAGE, "OPENCLAW_GATEWAY_PORT must be an integer from 1 to 65535");
+  }
+  return port;
+}
+
+const GATEWAY_PORT = gatewayPort(process.env.OPENCLAW_GATEWAY_PORT);
 
 function resolveToken() {
   // The gateway authenticates against its own config, so that token wins;

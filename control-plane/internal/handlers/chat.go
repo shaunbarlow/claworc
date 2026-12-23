@@ -104,7 +104,7 @@ func ChatProxy(w http.ResponseWriter, r *http.Request) {
 			content, _ := browserMsg["content"].(string)
 
 			if msgType != "chat" || content == "" {
-				log.Printf("[chat] Ignoring non-chat frame from browser: %s", string(data))
+				log.Print("[chat] Ignoring non-chat or empty chat frame from browser")
 				continue
 			}
 

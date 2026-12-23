@@ -3,6 +3,7 @@ package handlers
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"strings"
 	"time"
@@ -163,25 +164,25 @@ func ensureSearchPluginInstalled(ctx context.Context, agent openclawnative.Insta
 	}
 	stdout, _, code, err := agent.ExecOpenclaw(ctx, "plugins", "list", "--json")
 	if err != nil || code != 0 {
-		log.Printf("search-config: %s: could not list installed plugins, skipping %s install check: %v", name, provider, err)
+		log.Printf("search-config: %s: could not list installed plugins, skipping %s install check (exit %d): %s", utils.SanitizeForLog(name), utils.SanitizeForLog(provider), code, utils.SanitizeForLog(fmt.Sprint(err)))
 		return false
 	}
 	present, known := searchPluginPresent(stdout, provider)
 	if !known {
-		log.Printf("search-config: %s: could not read the agent's plugin list, skipping %s install check", name, provider)
+		log.Printf("search-config: %s: could not read the agent's plugin list, skipping %s install check", utils.SanitizeForLog(name), utils.SanitizeForLog(provider))
 		return false
 	}
 	if present {
 		return false
 	}
-	log.Printf("search-config: %s: installing %s for the %s search provider", name, spec, provider)
+	log.Printf("search-config: %s: installing %s for the %s search provider", utils.SanitizeForLog(name), utils.SanitizeForLog(spec), utils.SanitizeForLog(provider))
 	_, stderr, code, err := agent.ExecOpenclaw(ctx, "plugins", "install", spec, "--accept-capabilities", "--force")
 	if err != nil {
-		log.Printf("search-config: %s: %s install failed: %v", name, spec, err)
+		log.Printf("search-config: %s: %s install failed: %s", utils.SanitizeForLog(name), utils.SanitizeForLog(spec), utils.SanitizeForLog(err.Error()))
 		return false
 	}
 	if code != 0 {
-		log.Printf("search-config: %s: %s install exited %d: %s", name, spec, code, utils.SanitizeForLog(stderr))
+		log.Printf("search-config: %s: %s install exited %d: %s", utils.SanitizeForLog(name), utils.SanitizeForLog(spec), code, utils.SanitizeForLog(stderr))
 		return false
 	}
 	return true
@@ -204,11 +205,11 @@ func searchConfigSet(ctx context.Context, agent openclawnative.Instance, name, w
 	args := append([]string{"config", "set", path, value}, extraArgs...)
 	_, stderr, code, err := agent.ExecOpenclaw(ctx, args...)
 	if err != nil {
-		log.Printf("search-config: %s: set %s: %v", name, what, err)
+		log.Printf("search-config: %s: set %s: %s", utils.SanitizeForLog(name), utils.SanitizeForLog(what), utils.SanitizeForLog(err.Error()))
 		return false
 	}
 	if code != 0 {
-		log.Printf("search-config: %s: set %s failed: %s", name, what, utils.SanitizeForLog(stderr))
+		log.Printf("search-config: %s: set %s failed: %s", utils.SanitizeForLog(name), utils.SanitizeForLog(what), utils.SanitizeForLog(stderr))
 		return false
 	}
 	return true
@@ -227,7 +228,7 @@ func searchConfigSet(ctx context.Context, agent openclawnative.Instance, name, w
 func searchConfigUnset(ctx context.Context, agent openclawnative.Instance, name, path string) bool {
 	_, stderr, code, err := agent.ExecOpenclaw(ctx, "config", "unset", path)
 	if err != nil {
-		log.Printf("search-config: %s: unset %s: %v", name, path, err)
+		log.Printf("search-config: %s: unset %s: %s", utils.SanitizeForLog(name), utils.SanitizeForLog(path), utils.SanitizeForLog(err.Error()))
 		return false
 	}
 	if code == 0 {
@@ -236,7 +237,7 @@ func searchConfigUnset(ctx context.Context, agent openclawnative.Instance, name,
 	if strings.Contains(stderr, "Config path not found") {
 		return true // never set on this agent; nothing to clear
 	}
-	log.Printf("search-config: %s: unset %s failed: %s", name, path, utils.SanitizeForLog(stderr))
+	log.Printf("search-config: %s: unset %s failed: %s", utils.SanitizeForLog(name), utils.SanitizeForLog(path), utils.SanitizeForLog(stderr))
 	return false
 }
 
@@ -253,7 +254,6 @@ func searchConfigUnset(ctx context.Context, agent openclawnative.Instance, name,
 // Nothing here carries the API key; it reaches the agent only as the
 // BRAVE_API_KEY container env var (see buildSearchConfig for why).
 func applySearchConfig(ctx context.Context, agent openclawnative.Instance, name string, inst *database.Instance) {
-	name = utils.SanitizeForLog(name)
 	provider, webSearchCfg, ok := buildSearchConfig(inst)
 
 	if !ok {
@@ -271,7 +271,7 @@ func applySearchConfig(ctx context.Context, agent openclawnative.Instance, name 
 
 	webSearchJSON, err := json.Marshal(webSearchCfg)
 	if err != nil {
-		log.Printf("search-config: %s: marshal %s webSearch config: %v", name, provider, err)
+		log.Printf("search-config: %s: marshal %s webSearch config: %s", utils.SanitizeForLog(name), utils.SanitizeForLog(provider), utils.SanitizeForLog(err.Error()))
 		return
 	}
 	if !searchConfigSet(ctx, agent, name, provider+" webSearch config",
@@ -286,7 +286,7 @@ func applySearchConfig(ctx context.Context, agent openclawnative.Instance, name 
 
 	if installedNow {
 		if _, _, _, err := agent.ExecOpenclaw(ctx, "gateway", "stop", "--force"); err != nil {
-			log.Printf("search-config: %s: installed %s but could not restart the gateway: %v", name, provider, err)
+			log.Printf("search-config: %s: installed %s but could not restart the gateway: %s", utils.SanitizeForLog(name), utils.SanitizeForLog(provider), utils.SanitizeForLog(err.Error()))
 		}
 	}
 }
@@ -301,7 +301,7 @@ func pushSearchConfig(instanceID uint, name string) {
 		ctx := context.Background()
 		sshClient, err := SSHMgr.WaitForSSH(ctx, instanceID, searchConfigSSHWait)
 		if err != nil {
-			log.Printf("search-config: no SSH connection for instance %d, skipping push: %v", instanceID, err)
+			log.Printf("search-config: no SSH connection for instance %d, skipping push: %s", instanceID, utils.SanitizeForLog(err.Error()))
 			return
 		}
 		var inst database.Instance
