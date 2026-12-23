@@ -354,9 +354,12 @@ func (d *DockerOrchestrator) StopInstance(ctx context.Context, name string) erro
 }
 
 func (d *DockerOrchestrator) RestartInstance(ctx context.Context, name string, params CreateParams) error {
-	// Stop and remove the container, then recreate it so mount changes take effect
+	// Stop and remove the container, then recreate it so mount changes take effect.
+	// A missing container is not an error: restart then simply recreates it from
+	// the DB record. This is what brings instances back after their volumes are
+	// moved to a new Docker host (the containers themselves are not carried over).
 	timeout := 30
-	if err := d.client.ContainerStop(ctx, name, container.StopOptions{Timeout: &timeout}); err != nil {
+	if err := d.client.ContainerStop(ctx, name, container.StopOptions{Timeout: &timeout}); err != nil && !dockerclient.IsErrNotFound(err) {
 		return fmt.Errorf("stop container %s: %w", name, err)
 	}
 	if err := d.client.ContainerRemove(ctx, name, container.RemoveOptions{Force: true}); err != nil && !dockerclient.IsErrNotFound(err) {

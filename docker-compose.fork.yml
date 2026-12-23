@@ -11,13 +11,19 @@
 #   - Ports 80 and 443 must be reachable from the internet — Caddy uses 80
 #     for the ACME HTTP-01 challenge and to redirect to 443. These are the
 #     only ports published on 0.0.0.0; everything else stays on the tailnet.
+#   - CLAWORC_BIND_IP must be set (e.g. in a .env next to this file) to the
+#     host's tailnet IPv4 (`tailscale ip -4`). It is required, with no
+#     default, so the dashboard and SSH gateway can never fall back to
+#     0.0.0.0 or to another host's address.
+#   - CLAWORC_TAILNET_HOST (optional) is the host's MagicDNS name, allowed as
+#     a WebAuthn origin. Defaults to claworc.dragonfish-wyvern.ts.net.
 services:
   control-plane:
     image: shaunbarlow/claworc:latest
     container_name: claworc
     ports:
-      - "100.80.67.31:8000:8000"   # dashboard, tailnet-only (never 0.0.0.0 - docker bypasses ufw)
-      - "100.80.67.31:2222:2222"   # inbound SSH gateway
+      - "${CLAWORC_BIND_IP:?set CLAWORC_BIND_IP to this host's tailnet IP}:8000:8000"   # dashboard, tailnet-only (never 0.0.0.0 - docker bypasses ufw)
+      - "${CLAWORC_BIND_IP:?set CLAWORC_BIND_IP to this host's tailnet IP}:2222:2222"   # inbound SSH gateway
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock
       - /root/.claworc/data:/app/data
@@ -29,7 +35,7 @@ services:
       - CLAWORC_DATA_PATH=/app/data
       - CLAWORC_ALLOWED_HOST_MOUNTS=/srv/claworc-shared
       - CLAWORC_RP_ID=${CLAWORC_DOMAIN:-claworc.carsomyr.com}
-      - CLAWORC_RP_ORIGINS=https://${CLAWORC_DOMAIN:-claworc.carsomyr.com},https://claworc.dragonfish-wyvern.ts.net,http://100.80.67.31:8000
+      - CLAWORC_RP_ORIGINS=https://${CLAWORC_DOMAIN:-claworc.carsomyr.com},https://${CLAWORC_TAILNET_HOST:-claworc.dragonfish-wyvern.ts.net},http://${CLAWORC_BIND_IP}:8000
     restart: unless-stopped
     networks:
       - claworc
