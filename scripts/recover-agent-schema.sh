@@ -162,6 +162,14 @@ touch "$backup/.complete"
 printf "%s\n" "$backup"') || { log "backup failed; service left stopped; inspect partial backup"; exit 1; }
 log "backup complete at $BACKUP"
 
+# Legacy startup runs doctor again when its version stamp is stale. Capture the
+# same version before doctor and verify it again before stamping; never certify
+# an unknown or changed version.
+if [ "$SVC" = /run/service/svc-openclaw ]; then
+    VERSION=$(cx_oc 'set -o pipefail; openclaw --version | head -1') || { log "cannot determine OpenClaw version; service left stopped, backup at $BACKUP"; exit 1; }
+    [ -n "$VERSION" ] && [[ $VERSION != *$'\n'* ]] || { log "invalid OpenClaw version; service left stopped, backup at $BACKUP"; exit 1; }
+fi
+
 # Capture the actual doctor exit status, without a filtering pipeline.
 log "running openclaw doctor --fix --non-interactive"
 if cx_oc 'openclaw doctor --fix --non-interactive'; then :
@@ -171,6 +179,21 @@ else
     exit 1
 fi
 
+if [ "$SVC" = /run/service/svc-openclaw ]; then
+    # Pass version as an argument, not shell source. Atomic rename avoids a
+    # truncated stamp on write failure; the service is still stopped.
+    docker exec -u claworc -e HOME="$OC_HOME" -e OPENCLAW_SERVICE_REPAIR_POLICY=external "$CONTAINER" bash -s -- "$VERSION" <<'STAMP' || { log "version verification or stamp failed; service left stopped, backup at $BACKUP"; exit 1; }
+set -euo pipefail
+version=$(openclaw --version | head -1)
+[ -n "$version" ] && [ "$version" = "$1" ]
+stamp=/home/claworc/.openclaw/.claworc-doctor-version
+tmp=$(mktemp "${stamp}.XXXXXX")
+trap 'rm -f -- "$tmp"' EXIT
+printf '%s\n' "$version" > "$tmp"
+mv -fT -- "$tmp" "$stamp"
+STAMP
+fi
+
 MARK=$(cx "wc -l < '$LOG'") || { log "cannot read log; service left stopped, backup at $BACKUP"; exit 1; }
 [[ $MARK =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || { log "invalid log position; service left stopped, backup at $BACKUP"; exit 1; }
 log "starting $SVC; waiting up to ${READY_TIMEOUT}s for [gateway] ready"
@@ -178,8 +201,13 @@ cx "$S6/s6-svc -u '$SVC'" || { log "start failed; backup at $BACKUP"; exit 1; }
 deadline=$((SECONDS + READY_TIMEOUT))
 while [ "$SECONDS" -lt "$deadline" ]; do
     new=$(cx "tail -n +$((MARK + 1)) '$LOG'") || { log "cannot read gateway log; service status unknown, backup at $BACKUP"; exit 1; }
-    if grep -q '\[gateway\] ready' <<<"$new"; then log "gateway ready; backup at $BACKUP"; exit 0; fi
+    # Failure wins even if a ready line appeared earlier in the same read.
     if grep -q 'Gateway failed to start' <<<"$new"; then log "gateway failed to start; no rollback attempted, backup at $BACKUP"; exit 1; fi
+    if grep -q '\[gateway\] ready' <<<"$new"; then
+        health=$(cx "state=\$($S6/s6-svstat -u '$SVC') || exit 1; [ \"\$state\" = true ] || exit 1; pgrep -u claworc -f 'openclaw-gateway|openclaw gateway run' >/dev/null && echo healthy") || { log "gateway readiness observed but supervised health check failed; backup at $BACKUP"; exit 1; }
+        [ "$health" = healthy ] || { log "gateway readiness observed but supervised health ambiguous; backup at $BACKUP"; exit 1; }
+        log "gateway ready and supervised process healthy; backup at $BACKUP"; exit 0
+    fi
     sleep 5
 done
 log "timed out waiting for gateway; no rollback attempted, service status unknown, backup at $BACKUP"

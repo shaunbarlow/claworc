@@ -7,7 +7,19 @@ one of the integrated image's `svc-agent` and the legacy `svc-openclaw`. If
 both or neither exist it refuses to guess. It stops the selected s6 service,
 checks for a gateway process, backs up each agent database and its existing WAL
 and SHM files under `/home/claworc/.openclaw/backups/schema-recovery-*`, then
-runs doctor and starts the service only if doctor succeeds. Backups are retained.
+runs doctor and starts the service only if doctor succeeds. For legacy
+`svc-openclaw`, it captures the installed version before doctor and checks it
+again afterwards, then atomically updates the startup doctor-version stamp.
+This prevents the legacy startup from rerunning doctor for a stale stamp. If
+the version cannot be verified or the stamp cannot be written, the service
+remains stopped; a failed doctor never updates the stamp. Backups are retained.
+
+After starting, the script checks new log output for a startup failure before
+accepting a ready message, and verifies that s6 reports the service up and a
+gateway process is present. Any observed startup failure takes precedence over
+readiness, even if both appear in the same log read. This is a point-in-time
+check, not a guarantee of continued health or a network readiness probe; monitor
+the service after recovery. A failed health check leaves its state as-is.
 Use a maintenance window and ensure no other process writes the databases:
 stopping the gateway alone does not establish that other writers are absent.
 Keep all writers and filesystem layout changes quiesced throughout backup or

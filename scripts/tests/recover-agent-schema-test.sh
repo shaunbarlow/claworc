@@ -28,11 +28,19 @@ sys.stdout.write(out); sys.exit(p.returncode)
 DOCKER
 cat > "$T/bin/pgrep" <<'EOF2'
 #!/usr/bin/env bash
-exit "${PGREP_EXIT:-1}"
+if [ -n "${PGREP_EXIT:-}" ]; then exit "$PGREP_EXIT"; fi
+[ -f "$TEST_ROOT/running" ] && exit 0
+exit 1
 EOF2
 cat > "$T/bin/openclaw" <<'EOF2'
 #!/usr/bin/env bash
+if [ "${1:-}" = --version ]; then
+    [ "${VERSION_FAIL:-0}" = 0 ] || exit 3
+    if [ -f "$TEST_ROOT/version-changed" ]; then echo 2.0; else echo 1.0; fi
+    exit 0
+fi
 echo doctor >> "$TEST_ROOT/actions"
+[ "${CHANGE_VERSION:-0}" = 0 ] || touch "$TEST_ROOT/version-changed"
 printf changed > "$TEST_ROOT/home/claworc/.openclaw/agents/a/agent/openclaw-agent.sqlite"
 exit "${DOCTOR_EXIT:-0}"
 EOF2
@@ -40,7 +48,20 @@ cat > "$TEST_ROOT/command/s6-svc" <<'EOF2'
 #!/usr/bin/env bash
 echo "svc $1 $2" >> "$TEST_ROOT/actions"
 if [ "$1" = -d ] && [ "${BREAK_AFTER_PREFLIGHT:-0}" = 1 ]; then rm -f "$TEST_ROOT$BREAK_MARKER/.complete"; fi
-if [ "$1" = -u ] && [ "${READY_ON_START:-0}" = 1 ]; then echo "[gateway] ready" >> "$TEST_ROOT/var/log/claworc/openclaw.log"; fi
+if [ "$1" = -d ]; then rm -f "$TEST_ROOT/running"; fi
+if [ "$1" = -u ]; then
+    if [[ "$2" = *svc-openclaw ]] && [ "$(cat "$TEST_ROOT/home/claworc/.openclaw/.claworc-doctor-version" 2>/dev/null || :)" != 1.0 ]; then
+        openclaw doctor --fix --non-interactive
+    fi
+    [ "${HEALTHY_ON_START:-1}" = 0 ] || touch "$TEST_ROOT/running"
+    if [ "${READY_ON_START:-0}" = 1 ]; then echo "[gateway] ready" >> "$TEST_ROOT/var/log/claworc/openclaw.log"; fi
+    if [ "${FAIL_ON_START:-0}" = 1 ]; then echo "Gateway failed to start" >> "$TEST_ROOT/var/log/claworc/openclaw.log"; fi
+fi
+EOF2
+cat > "$TEST_ROOT/command/s6-svstat" <<'EOF2'
+#!/usr/bin/env bash
+[ "${SVSTAT_EXIT:-0}" = 0 ] || exit 1
+if [ "${SUPERVISED_UP:-1}" = 1 ]; then echo true; else echo false; fi
 EOF2
 cat > "$TEST_ROOT/command/s6-svwait" <<'EOF2'
 #!/usr/bin/env bash
@@ -145,10 +166,55 @@ before=$(grep -c '^doctor$' "$TEST_ROOT/actions")
 if run --force; then fail 'failed stop accepted'; fi
 [ "$(grep -c '^doctor$' "$TEST_ROOT/actions")" = "$before" ] || fail 'doctor ran after failed stop'
 unset WAIT_EXIT DOCTOR_EXIT
+stamp=$TEST_ROOT/home/claworc/.openclaw/.claworc-doctor-version
+printf 'old\n' > "$stamp"
+export DOCTOR_EXIT=7
+if run --force; then fail 'failed doctor accepted'; fi
+[ "$(cat "$stamp")" = old ] || fail 'failed doctor stamped version'
+unset DOCTOR_EXIT
+export VERSION_FAIL=1
+before=$(grep -c '^doctor$' "$TEST_ROOT/actions")
+if run --force; then fail 'unknown version accepted'; fi
+[ "$(cat "$stamp")" = old ] || fail 'unknown version stamped'
+[ "$(grep -c '^doctor$' "$TEST_ROOT/actions")" = "$before" ] || fail 'doctor ran with unknown version'
+unset VERSION_FAIL
+export CHANGE_VERSION=1
+if run --force; then fail 'version change accepted'; fi
+[ "$(cat "$stamp")" = old ] || fail 'changed version stamped'
+unset CHANGE_VERSION
+rm "$TEST_ROOT/version-changed"
+mv "$stamp" "$T/old-stamp"
+mkdir "$stamp"
+before=$(grep -c '^svc -u' "$TEST_ROOT/actions" || :)
+if run --force; then fail 'stamp write failure accepted'; fi
+[ "$(grep -c '^svc -u' "$TEST_ROOT/actions" || :)" = "$before" ] || fail 'started after stamp failure'
+rmdir "$stamp"; mv "$T/old-stamp" "$stamp"
 export READY_ON_START=1
+before=$(grep -c '^doctor$' "$TEST_ROOT/actions")
 run --force || fail 'successful recovery failed'
 grep -q 'gateway ready' "$T/out" || fail 'readiness not detected'
-unset READY_ON_START
+[ "$(cat "$stamp")" = 1.0 ] || fail 'successful doctor did not stamp version'
+[ "$(grep -c '^doctor$' "$TEST_ROOT/actions")" -eq "$((before + 1))" ] || fail 'legacy startup ran doctor a second time'
+export FAIL_ON_START=1
+if run --force; then fail 'ready followed by failure accepted'; fi
+grep -q 'gateway failed to start' "$T/out" || fail 'failure not prioritized'
+unset FAIL_ON_START
+export SUPERVISED_UP=0
+if run --force; then fail 'unsupervised readiness accepted'; fi
+grep -q 'supervised health check failed' "$T/out" || fail 'supervisor failure not reported'
+unset SUPERVISED_UP
+export HEALTHY_ON_START=0
+if run --force; then fail 'dead gateway readiness accepted'; fi
+grep -q 'supervised health check failed' "$T/out" || fail 'dead gateway not reported'
+unset HEALTHY_ON_START
+export SVSTAT_EXIT=1
+if run --force; then fail 'failed supervisor query accepted'; fi
+unset SVSTAT_EXIT
+# Integrated service does not depend on the legacy stamp or version command.
+mv "$TEST_ROOT/run/service/svc-openclaw" "$TEST_ROOT/run/service/svc-agent"
+export VERSION_FAIL=1
+run --force || fail 'integrated service unexpectedly required legacy version'
+unset VERSION_FAIL READY_ON_START
 # Missing logs must not be interpreted as no mismatch.
 rm "$TEST_ROOT/var/log/claworc/openclaw.log"
 if run; then fail 'missing log accepted'; fi
