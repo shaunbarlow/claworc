@@ -29,7 +29,7 @@ DOCKER
 cat > "$T/bin/pgrep" <<'EOF2'
 #!/usr/bin/env bash
 if [ -n "${PGREP_EXIT:-}" ]; then exit "$PGREP_EXIT"; fi
-[ -f "$TEST_ROOT/running" ] && exit 0
+if [ -f "$TEST_ROOT/running" ]; then cat "$TEST_ROOT/pid"; exit 0; fi
 exit 1
 EOF2
 cat > "$T/bin/openclaw" <<'EOF2'
@@ -50,18 +50,24 @@ echo "svc $1 $2" >> "$TEST_ROOT/actions"
 if [ "$1" = -d ] && [ "${BREAK_AFTER_PREFLIGHT:-0}" = 1 ]; then rm -f "$TEST_ROOT$BREAK_MARKER/.complete"; fi
 if [ "$1" = -d ]; then rm -f "$TEST_ROOT/running"; fi
 if [ "$1" = -u ]; then
+    if [ "${REPLACE_ON_ENABLE:-0}" = 1 ]; then echo 222 > "$TEST_ROOT/pid"; fi
+    exit 0
+fi
+if [ "$1" = -o ]; then
     if [[ "$2" = *svc-openclaw ]] && [ "$(cat "$TEST_ROOT/home/claworc/.openclaw/.claworc-doctor-version" 2>/dev/null || :)" != 1.0 ]; then
         openclaw doctor --fix --non-interactive
     fi
+    echo 111 > "$TEST_ROOT/pid"
     [ "${HEALTHY_ON_START:-1}" = 0 ] || touch "$TEST_ROOT/running"
     if [ "${READY_ON_START:-0}" = 1 ]; then echo "[gateway] ready" >> "$TEST_ROOT/var/log/claworc/openclaw.log"; fi
     if [ "${FAIL_ON_START:-0}" = 1 ]; then echo "Gateway failed to start" >> "$TEST_ROOT/var/log/claworc/openclaw.log"; fi
+    if [ "${EXIT_AFTER_READY:-0}" = 1 ]; then rm -f "$TEST_ROOT/running"; fi
 fi
 EOF2
 cat > "$TEST_ROOT/command/s6-svstat" <<'EOF2'
 #!/usr/bin/env bash
 [ "${SVSTAT_EXIT:-0}" = 0 ] || exit 1
-if [ "${SUPERVISED_UP:-1}" = 1 ]; then echo true; else echo false; fi
+if [ "${SUPERVISED_UP:-1}" = 1 ] && [ -f "$TEST_ROOT/running" ]; then echo "true $(cat "$TEST_ROOT/pid") @123"; else echo "false 0 @123"; fi
 EOF2
 cat > "$TEST_ROOT/command/s6-svwait" <<'EOF2'
 #!/usr/bin/env bash
@@ -195,6 +201,16 @@ run --force || fail 'successful recovery failed'
 grep -q 'gateway ready' "$T/out" || fail 'readiness not detected'
 [ "$(cat "$stamp")" = 1.0 ] || fail 'successful doctor did not stamp version'
 [ "$(grep -c '^doctor$' "$TEST_ROOT/actions")" -eq "$((before + 1))" ] || fail 'legacy startup ran doctor a second time'
+export EXIT_AFTER_READY=1
+if run --force; then fail 'silent exit after ready accepted'; fi
+grep -q 'supervised health check failed' "$T/out" || fail 'silent exit not reported'
+[ ! -f "$TEST_ROOT/running" ] || fail 'silent exit not stopped'
+unset EXIT_AFTER_READY
+export REPLACE_ON_ENABLE=1
+if run --force; then fail 'replacement after ready accepted'; fi
+grep -q 'gateway changed during supervision transition' "$T/out" || fail 'replacement not reported'
+[ ! -f "$TEST_ROOT/running" ] || fail 'replacement not stopped'
+unset REPLACE_ON_ENABLE
 export FAIL_ON_START=1
 if run --force; then fail 'ready followed by failure accepted'; fi
 grep -q 'gateway failed to start' "$T/out" || fail 'failure not prioritized'

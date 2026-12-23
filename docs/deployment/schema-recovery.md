@@ -14,12 +14,18 @@ This prevents the legacy startup from rerunning doctor for a stale stamp. If
 the version cannot be verified or the stamp cannot be written, the service
 remains stopped; a failed doctor never updates the stamp. Backups are retained.
 
-After starting, the script checks new log output for a startup failure before
-accepting a ready message, and verifies that s6 reports the service up and a
-gateway process is present. Any observed startup failure takes precedence over
-readiness, even if both appear in the same log read. This is a point-in-time
-check, not a guarantee of continued health or a network readiness probe; monitor
-the service after recovery. A failed health check leaves its state as-is.
+The script starts the service with s6's one-shot mode, so a process that exits
+before readiness cannot be silently replaced by s6. It checks new log output
+for a startup failure before accepting readiness, requires the gateway itself
+(not a wrapper) to be the s6-supervised process, and verifies its s6 PID and
+state-change timestamp again after enabling normal restart supervision. A
+wrapper-based service will fail closed and need manual investigation. A failure
+or timeout after start triggers a stop request and waits for confirmation; if
+that cannot be confirmed, inspect the service manually. Do not have another
+operator or automation alter the service during recovery. The check is
+point-in-time, not a network probe or guarantee of continued health; monitor
+the service after recovery. Log rotation or unrelated writers to the gateway
+log during recovery can cause ambiguous results and must be avoided.
 Use a maintenance window and ensure no other process writes the databases:
 stopping the gateway alone does not establish that other writers are absent.
 Keep all writers and filesystem layout changes quiesced throughout backup or
@@ -29,7 +35,7 @@ checks are not locks and do not protect against concurrent changes.
 **No automatic rollback is attempted.** Doctor may partially change databases,
 configuration, or other state even if it exits nonzero; SQLite `user_version`
 does not prove otherwise. On doctor or backup failure the script leaves the
-service stopped. After a start, failure or timeout leaves its state as-is. On
+service stopped. After a start, failure or timeout attempts to stop the service. On
 any ambiguous Docker, log or process status, inspect the container and service
 manually. A database-only restore is not a complete rollback of doctor or an
 image upgrade. Preserve current data and investigate before restoring; restore

@@ -196,19 +196,32 @@ fi
 
 MARK=$(cx "wc -l < '$LOG'") || { log "cannot read log; service left stopped, backup at $BACKUP"; exit 1; }
 [[ $MARK =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || { log "invalid log position; service left stopped, backup at $BACKUP"; exit 1; }
-log "starting $SVC; waiting up to ${READY_TIMEOUT}s for [gateway] ready"
-cx "$S6/s6-svc -u '$SVC'" || { log "start failed; backup at $BACKUP"; exit 1; }
+# One-shot startup forbids s6 from replacing a failed process before we read
+# its ready line. Other operators must not change service state concurrently.
+log "starting $SVC once; waiting up to ${READY_TIMEOUT}s for [gateway] ready"
+stop_after_start_failure() {
+    cx "$S6/s6-svc -d '$SVC' && $S6/s6-svwait -D -t 60000 '$SVC'" || log "could not confirm service stopped; inspect manually"
+}
+cx "$S6/s6-svc -o '$SVC'" || { log "start failed; backup at $BACKUP"; stop_after_start_failure; exit 1; }
 deadline=$((SECONDS + READY_TIMEOUT))
 while [ "$SECONDS" -lt "$deadline" ]; do
-    new=$(cx "tail -n +$((MARK + 1)) '$LOG'") || { log "cannot read gateway log; service status unknown, backup at $BACKUP"; exit 1; }
-    # Failure wins even if a ready line appeared earlier in the same read.
-    if grep -q 'Gateway failed to start' <<<"$new"; then log "gateway failed to start; no rollback attempted, backup at $BACKUP"; exit 1; fi
+    new=$(cx "tail -n +$((MARK + 1)) '$LOG'") || { log "cannot read gateway log; backup at $BACKUP"; stop_after_start_failure; exit 1; }
+    if grep -q 'Gateway failed to start' <<<"$new"; then log "gateway failed to start; backup at $BACKUP"; stop_after_start_failure; exit 1; fi
     if grep -q '\[gateway\] ready' <<<"$new"; then
-        health=$(cx "state=\$($S6/s6-svstat -u '$SVC') || exit 1; [ \"\$state\" = true ] || exit 1; pgrep -u claworc -f 'openclaw-gateway|openclaw gateway run' >/dev/null && echo healthy") || { log "gateway readiness observed but supervised health check failed; backup at $BACKUP"; exit 1; }
-        [ "$health" = healthy ] || { log "gateway readiness observed but supervised health ambiguous; backup at $BACKUP"; exit 1; }
+        # Require the gateway itself to be the supervised process, not merely
+        # an unrelated matching process or a wrapper that can replace children.
+        # updownsince also detects rapid PID reuse across supervisor restarts.
+        health_cmd="state=\$($S6/s6-svstat -o up,pid,updownsince '$SVC') || exit 1; set -- \$state; [ \$# -eq 3 ] && [ \$1 = true ] || exit 1; case \$2 in ''|*[!0-9]*) exit 1;; esac; pgrep -u claworc -f 'openclaw-gateway|openclaw gateway run' | grep -Fx -- \"\$2\" >/dev/null || exit 1; printf '%s\\n' \"\$state\""
+        identity=$(cx "$health_cmd") || { log "gateway readiness observed but supervised health check failed; backup at $BACKUP"; stop_after_start_failure; exit 1; }
+        # Re-enable normal s6 restart policy only after the one-shot process is
+        # ready. Reject any exit/replacement during the transition.
+        cx "$S6/s6-svc -u '$SVC'" || { log "cannot enable normal supervision; backup at $BACKUP"; stop_after_start_failure; exit 1; }
+        after=$(cx "$health_cmd") || { log "gateway changed during supervision transition; backup at $BACKUP"; stop_after_start_failure; exit 1; }
+        [ "$identity" = "$after" ] || { log "gateway changed during supervision transition; backup at $BACKUP"; stop_after_start_failure; exit 1; }
         log "gateway ready and supervised process healthy; backup at $BACKUP"; exit 0
     fi
     sleep 5
 done
-log "timed out waiting for gateway; no rollback attempted, service status unknown, backup at $BACKUP"
+log "timed out waiting for gateway; backup at $BACKUP"
+stop_after_start_failure
 exit 1
