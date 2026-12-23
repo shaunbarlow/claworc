@@ -1,0 +1,62 @@
+# Fork deployment: pins every image to the shaunbarlow/* Docker Hub namespace
+# (built by this fork's CI) instead of the upstream claworc/* images.
+#
+# Fronts Claworc with Caddy for automatic HTTPS (Let's Encrypt) on
+# CLAWORC_DOMAIN, while the dashboard port itself stays tailnet-only.
+#
+#   docker compose -f docker-compose.fork.yml up -d
+#
+# Requirements:
+#   - CLAWORC_DOMAIN must resolve (DNS A/AAAA) to this host's public IP.
+#   - Ports 80 and 443 must be reachable from the internet — Caddy uses 80
+#     for the ACME HTTP-01 challenge and to redirect to 443. These are the
+#     only ports published on 0.0.0.0; everything else stays on the tailnet.
+services:
+  control-plane:
+    image: shaunbarlow/claworc:latest
+    container_name: claworc
+    ports:
+      - "100.80.67.31:8000:8000"   # dashboard, tailnet-only (never 0.0.0.0 - docker bypasses ufw)
+      - "100.80.67.31:2222:2222"   # inbound SSH gateway
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /root/.claworc/data:/app/data
+      # Host-backed shared folders: MUST be the same path on both sides.
+      # The daemon resolves the bind Source on the host, but the control
+      # plane's allowlist/mkdir checks run inside this container.
+      - /srv/claworc-shared:/srv/claworc-shared
+    environment:
+      - CLAWORC_DATA_PATH=/app/data
+      - CLAWORC_ALLOWED_HOST_MOUNTS=/srv/claworc-shared
+      - CLAWORC_RP_ID=${CLAWORC_DOMAIN:-claworc.carsomyr.com}
+      - CLAWORC_RP_ORIGINS=https://${CLAWORC_DOMAIN:-claworc.carsomyr.com},https://claworc.dragonfish-wyvern.ts.net,http://100.80.67.31:8000
+    restart: unless-stopped
+    networks:
+      - claworc
+
+  caddy:
+    image: caddy:2-alpine
+    container_name: claworc-caddy
+    ports:
+      - "80:80"     # ACME HTTP-01 challenge + redirect to 443
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - ./caddy/sites:/etc/caddy/sites:ro   # one *.caddy file per extra hostname
+      - caddy-data:/data       # ACME account + issued certs; keep to avoid re-issuance rate limits
+      - caddy-config:/config
+    environment:
+      - CLAWORC_DOMAIN=${CLAWORC_DOMAIN:-claworc.carsomyr.com}
+    depends_on:
+      - control-plane
+    restart: unless-stopped
+    networks:
+      - claworc
+
+volumes:
+  caddy-data:
+  caddy-config:
+
+networks:
+  claworc:
+    name: claworc
