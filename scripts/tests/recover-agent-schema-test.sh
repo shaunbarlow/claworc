@@ -229,7 +229,11 @@ unset SVSTAT_EXIT
 # Integrated service does not depend on the legacy stamp or version command.
 mv "$TEST_ROOT/run/service/svc-openclaw" "$TEST_ROOT/run/service/svc-agent"
 export VERSION_FAIL=1
-run --force || fail 'integrated service unexpectedly required legacy version'
+before=$(grep -c '^svc -o' "$TEST_ROOT/actions" || :)
+if run --force; then fail 'integrated manual handoff returned success'; fi
+grep -q 'doctor succeeded; integrated wrapper requires manual start' "$T/out" || fail 'integrated handoff not reported'
+[ "$(grep -c '^svc -o' "$TEST_ROOT/actions" || :)" = "$before" ] || fail 'integrated wrapper started automatically'
+[ ! -f "$TEST_ROOT/running" ] || fail 'integrated service not left stopped'
 unset VERSION_FAIL READY_ON_START
 # Missing logs must not be interpreted as no mismatch.
 rm "$TEST_ROOT/var/log/claworc/openclaw.log"

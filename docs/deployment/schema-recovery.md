@@ -7,19 +7,27 @@ one of the integrated image's `svc-agent` and the legacy `svc-openclaw`. If
 both or neither exist it refuses to guess. It stops the selected s6 service,
 checks for a gateway process, backs up each agent database and its existing WAL
 and SHM files under `/home/claworc/.openclaw/backups/schema-recovery-*`, then
-runs doctor and starts the service only if doctor succeeds. For legacy
+runs doctor. It only automatically starts the legacy service, and only if doctor succeeds. For legacy
 `svc-openclaw`, it captures the installed version before doctor and checks it
 again afterwards, then atomically updates the startup doctor-version stamp.
 This prevents the legacy startup from rerunning doctor for a stale stamp. If
 the version cannot be verified or the stamp cannot be written, the service
 remains stopped; a failed doctor never updates the stamp. Backups are retained.
 
-The script starts the service with s6's one-shot mode, so a process that exits
+For integrated `svc-agent`, successful doctor execution ends with a **nonzero
+exit**, the backup path, and an explicit manual-start handoff; the service remains
+stopped. The integrated image runs a wrapper around a gateway pipeline, so its
+s6 PID and a log line cannot establish the continued identity of the gateway
+child. An operator must inspect doctor results, start the service using the
+container’s normal operational procedure, and independently verify the live
+gateway and readiness. Do not interpret the nonzero exit as a completed
+automated recovery.
+
+For legacy `svc-openclaw`, the script starts the service with s6's one-shot mode, so a process that exits
 before readiness cannot be silently replaced by s6. It checks new log output
 for a startup failure before accepting readiness, requires the gateway itself
 (not a wrapper) to be the s6-supervised process, and verifies its s6 PID and
-state-change timestamp again after enabling normal restart supervision. A
-wrapper-based service will fail closed and need manual investigation. A failure
+state-change timestamp again after enabling normal restart supervision. Unexpected wrapper-based legacy services fail closed and need manual investigation. A failure
 or timeout after start triggers a stop request and waits for confirmation; if
 that cannot be confirmed, inspect the service manually. Do not have another
 operator or automation alter the service during recovery. The check is

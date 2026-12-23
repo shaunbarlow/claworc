@@ -194,6 +194,14 @@ mv -fT -- "$tmp" "$stamp"
 STAMP
 fi
 
+# The integrated svc-agent supervises a shell pipeline, not the gateway PID.
+# A log line plus wrapper liveness cannot prove that the emitting child is
+# still alive. Leave it stopped and require an operator to start and verify it.
+if [ "$SVC" = /run/service/svc-agent ]; then
+    log "doctor succeeded; integrated wrapper requires manual start and readiness verification; service remains stopped, backup at $BACKUP"
+    exit 1
+fi
+
 MARK=$(cx "wc -l < '$LOG'") || { log "cannot read log; service left stopped, backup at $BACKUP"; exit 1; }
 [[ $MARK =~ ^[[:space:]]*[0-9]+[[:space:]]*$ ]] || { log "invalid log position; service left stopped, backup at $BACKUP"; exit 1; }
 # One-shot startup forbids s6 from replacing a failed process before we read
