@@ -40,32 +40,45 @@ if [ "$MODE" = recover ]; then
     esac
 fi
 
-log "stopping $SVC"
-cx "$S6/s6-svc -d '$SVC' && $S6/s6-svwait -D -t 60000 '$SVC'" || { log "stop not confirmed; inspect service manually"; exit 1; }
-# Encode the process check result so docker failure cannot masquerade as no match.
-process_state=$(cx "pgrep -u claworc -f 'openclaw-gateway|openclaw gateway run' >/dev/null; rc=\$?; case \$rc in 0) echo alive;; 1) echo stopped;; *) exit \$rc;; esac") || { log "cannot verify gateway stopped; service left stopped"; exit 1; }
-[ "$process_state" = stopped ] || { log "gateway still alive or process state ambiguous; service left stopped"; exit 1; }
-
+# Validate before stopping, then validate again after the stop. This is not a
+# lock: operators must quiesce all writers and filesystem layout changes.
 if [ "$MODE" = restore ]; then
-    # Only backups created by this script are accepted, and the path is passed
-    # as a positional argument, never interpolated into shell source.
-    case "$BACKUP" in "$OC_HOME"/.openclaw/backups/schema-recovery-*) ;; *) log "invalid backup path; service left stopped"; exit 1;; esac
-    log "restoring from $BACKUP; service will remain stopped"
-    docker exec -u claworc "$CONTAINER" bash -s -- "$BACKUP" <<'RESTORE'
+    case "$BACKUP" in "$OC_HOME"/.openclaw/backups/schema-recovery-*) ;; *) log "invalid backup path"; exit 1;; esac
+    leaf=${BACKUP#"$OC_HOME"/.openclaw/backups/}
+    case "$leaf" in */*|*..*) log "invalid backup path"; exit 1;; esac
+    read -r -d '' RESTORE_SCRIPT <<'RESTORE' || :
 set -euo pipefail
-backup=$1
+backup=$1; action=$2
 root=/home/claworc/.openclaw
-# Reject traversal/symlinks and incomplete backups.
-[[ $backup != *..* && ! -L $backup && -f $backup/.complete && ! -L $backup/.complete ]] || exit 1
-shopt -s nullglob
+# Check every component, not only the final directory. Never follow links.
+for dir in /home /home/claworc "$root" "$root/backups" "$backup" "$root/agents"; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || { echo "unsafe directory: $dir" >&2; exit 1; }
+done
+[ -f "$backup/.complete" ] && [ ! -L "$backup/.complete" ] || exit 1
+shopt -s nullglob dotglob
+for entry in "$backup"/*; do
+    case ${entry##*/} in .complete) continue;; openclaw.json) [ -f "$entry" ] && [ ! -L "$entry" ] || exit 1; continue;; esac
+    [ -d "$entry" ] && [ ! -L "$entry" ] && [ -d "$entry/agent" ] && [ ! -L "$entry/agent" ] || exit 1
+    [ -f "$entry/agent/openclaw-agent.sqlite" ] && [ ! -L "$entry/agent/openclaw-agent.sqlite" ] || exit 1
+done
 files=("$backup"/*/agent/openclaw-agent.sqlite)
 ((${#files[@]})) || exit 1
-# Preflight the complete set before changing anything.
 for src in "${files[@]}"; do
-    rel=${src#"$backup"/}; dest=$root/agents/$rel
-    [ -f "$src" ] && [ ! -L "$src" ] && [ -d "${dest%/*}" ] && [ ! -L "${dest%/*}" ] || exit 1
-    for suffix in -wal -shm; do [ ! -L "$src$suffix" ] || exit 1; done
+    rel=${src#"$backup"/}; agent=${rel%%/*}; dest=$root/agents/$rel
+    for dir in "$backup/$agent" "$backup/$agent/agent" "$root/agents/$agent" "$root/agents/$agent/agent"; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] || { echo "unsafe directory: $dir" >&2; exit 1; }
+    done
+    for file in "$src" "$dest"; do
+        [ -f "$file" ] && [ ! -L "$file" ] || { echo "unsafe database: $file" >&2; exit 1; }
+        for suffix in -wal -shm; do
+            side=$file$suffix
+            if [ -e "$side" ] || [ -L "$side" ]; then
+                [ -f "$side" ] && [ ! -L "$side" ] || { echo "unsafe sidecar: $side" >&2; exit 1; }
+            fi
+        done
+    done
 done
+[ "$action" = apply ] || exit 0
 for src in "${files[@]}"; do
     rel=${src#"$backup"/}; dest=$root/agents/$rel
     cp -a -- "$src" "$dest"
@@ -75,6 +88,18 @@ for src in "${files[@]}"; do
     done
 done
 RESTORE
+    docker exec -u claworc "$CONTAINER" bash -s -- "$BACKUP" check <<<"$RESTORE_SCRIPT" || { log "restore preflight failed; service not stopped"; exit 1; }
+fi
+
+log "stopping $SVC"
+cx "$S6/s6-svc -d '$SVC' && $S6/s6-svwait -D -t 60000 '$SVC'" || { log "stop not confirmed; inspect service manually"; exit 1; }
+# Encode the process check result so docker failure cannot masquerade as no match.
+process_state=$(cx "pgrep -u claworc -f 'openclaw-gateway|openclaw gateway run' >/dev/null; rc=\$?; case \$rc in 0) echo alive;; 1) echo stopped;; *) exit \$rc;; esac") || { log "cannot verify gateway stopped; service left stopped"; exit 1; }
+[ "$process_state" = stopped ] || { log "gateway still alive or process state ambiguous; service left stopped"; exit 1; }
+
+if [ "$MODE" = restore ]; then
+    log "restoring from $BACKUP; service will remain stopped"
+    docker exec -u claworc "$CONTAINER" bash -s -- "$BACKUP" apply <<<"$RESTORE_SCRIPT" || { log "restore validation or copy failed; service left stopped"; exit 1; }
     log "restore complete; service remains stopped. Verify all state before starting it manually."
     exit 0
 fi
@@ -82,19 +107,57 @@ fi
 # A unique directory and completion marker prevent using partial backups.
 BACKUP=$(cx_oc 'set -euo pipefail
 root=/home/claworc/.openclaw
-mkdir -p "$root/backups"
+for dir in /home /home/claworc "$root" "$root/agents"; do
+    [ -d "$dir" ] && [ ! -L "$dir" ] || { echo "unsafe directory: $dir" >&2; exit 1; }
+done
+if [ -e "$root/backups" ] || [ -L "$root/backups" ]; then
+    [ -d "$root/backups" ] && [ ! -L "$root/backups" ] || exit 1
+else mkdir "$root/backups"; fi
 backup=$(mktemp -d "$root/backups/schema-recovery-XXXXXXXX")
-shopt -s nullglob
+shopt -s nullglob dotglob
+for entry in "$root"/agents/*; do
+    [ -d "$entry" ] && [ ! -L "$entry" ] || exit 1
+    if [ -e "$entry/agent" ] || [ -L "$entry/agent" ]; then
+        [ -d "$entry/agent" ] && [ ! -L "$entry/agent" ] || exit 1
+    fi
+done
 files=("$root"/agents/*/agent/openclaw-agent.sqlite)
 ((${#files[@]})) || { echo "no agent databases found" >&2; exit 1; }
+# Preflight the whole source set before copying. A dangling symlink is present.
+for f in "${files[@]}"; do
+    rel=${f#"$root"/agents/}; agent=${rel%%/*}
+    for dir in "$root/agents/$agent" "$root/agents/$agent/agent"; do
+        [ -d "$dir" ] && [ ! -L "$dir" ] || exit 1
+    done
+    [ -f "$f" ] && [ ! -L "$f" ] || exit 1
+    for suffix in -wal -shm; do
+        side=$f$suffix
+        if [ -e "$side" ] || [ -L "$side" ]; then [ -f "$side" ] && [ ! -L "$side" ] || exit 1; fi
+    done
+done
+config=$root/openclaw.json
+if [ -e "$config" ] || [ -L "$config" ]; then [ -f "$config" ] && [ ! -L "$config" ] || exit 1; fi
 for f in "${files[@]}"; do
     rel=${f#"$root"/agents/}; mkdir -p "$backup/${rel%/*}"
     cp -a -- "$f" "$backup/$rel"
     for suffix in -wal -shm; do
-        if [ -e "$f$suffix" ]; then cp -a -- "$f$suffix" "$backup/$rel$suffix"; fi
+        if [ -e "$f$suffix" ] || [ -L "$f$suffix" ]; then cp -a -- "$f$suffix" "$backup/$rel$suffix"; fi
     done
 done
-if [ -f "$root/openclaw.json" ]; then cp -a -- "$root/openclaw.json" "$backup/"; fi
+if [ -e "$config" ] || [ -L "$config" ]; then cp -a -- "$config" "$backup/"; fi
+# Verify copied objects and source presence before certifying completion.
+for f in "${files[@]}"; do
+    rel=${f#"$root"/agents/}
+    for suffix in "" -wal -shm; do
+        src=$f$suffix; dst=$backup/$rel$suffix
+        if [ -e "$src" ] || [ -L "$src" ]; then
+            [ -f "$src" ] && [ ! -L "$src" ] && [ -f "$dst" ] && [ ! -L "$dst" ] || exit 1
+        else [ -n "$suffix" ] && [ ! -e "$dst" ] && [ ! -L "$dst" ] || exit 1; fi
+    done
+done
+if [ -e "$config" ] || [ -L "$config" ]; then
+    [ -f "$config" ] && [ ! -L "$config" ] && [ -f "$backup/openclaw.json" ] && [ ! -L "$backup/openclaw.json" ] || exit 1
+fi
 touch "$backup/.complete"
 printf "%s\n" "$backup"') || { log "backup failed; service left stopped; inspect partial backup"; exit 1; }
 log "backup complete at $BACKUP"

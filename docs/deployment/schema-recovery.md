@@ -10,6 +10,9 @@ and SHM files under `/home/claworc/.openclaw/backups/schema-recovery-*`, then
 runs doctor and starts the service only if doctor succeeds. Backups are retained.
 Use a maintenance window and ensure no other process writes the databases:
 stopping the gateway alone does not establish that other writers are absent.
+Keep all writers and filesystem layout changes quiesced throughout backup or
+restore, including between restore preflight and its post-stop recheck. The
+checks are not locks and do not protect against concurrent changes.
 
 **No automatic rollback is attempted.** Doctor may partially change databases,
 configuration, or other state even if it exits nonzero; SQLite `user_version`
@@ -28,6 +31,15 @@ backup is acceptable:
 ```
 scripts/recover-agent-schema.sh CONTAINER --restore /home/claworc/.openclaw/backups/schema-recovery-XXXXXXXX
 ```
+
+The script validates the backup and destination before stopping the service,
+then checks them again after the stop. Invalid preflight leaves the service
+untouched; failures after stopping leave it stopped. Only a direct
+`schema-recovery-*` child of the backups directory with a regular `.complete`
+marker is accepted; symlinked path components and non-regular database or
+sidecar files are rejected. Older backups without that marker are not accepted:
+inspect and recover them manually after independently verifying their contents;
+do not add a marker merely to bypass validation.
 
 This stops and checks the service again. For each database in the backup it
 restores the database and replaces WAL/SHM if captured, or removes the

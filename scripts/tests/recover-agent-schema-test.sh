@@ -39,6 +39,7 @@ EOF2
 cat > "$TEST_ROOT/command/s6-svc" <<'EOF2'
 #!/usr/bin/env bash
 echo "svc $1 $2" >> "$TEST_ROOT/actions"
+if [ "$1" = -d ] && [ "${BREAK_AFTER_PREFLIGHT:-0}" = 1 ]; then rm -f "$TEST_ROOT$BREAK_MARKER/.complete"; fi
 if [ "$1" = -u ] && [ "${READY_ON_START:-0}" = 1 ]; then echo "[gateway] ready" >> "$TEST_ROOT/var/log/claworc/openclaw.log"; fi
 EOF2
 cat > "$TEST_ROOT/command/s6-svwait" <<'EOF2'
@@ -70,6 +71,61 @@ backup=$(sed -n 's/.*backup complete at //p' "$T/out")
 printf other > "$DB-wal"; rm "$DB-shm"
 run --restore "$backup" || fail 'restore with sidecars failed'
 [ "$(cat "$DB-wal")" = wal ] && [ "$(cat "$DB-shm")" = shm ] || fail 'sidecar contents not restored'
+# Invalid restores must fail before any service stop.
+assert_no_stop() {
+    local count
+    count=$(grep -c '^svc -d' "$TEST_ROOT/actions" || :)
+    if run --restore "$1"; then fail "invalid restore accepted: $1"; fi
+    [ "$(grep -c '^svc -d' "$TEST_ROOT/actions" || :)" = "$count" ] || fail 'invalid restore stopped service'
+}
+assert_no_stop "$backup/nested"
+assert_no_stop /home/claworc/.openclaw/backups/schema-recovery-missing
+mv "$TEST_ROOT/home/claworc/.openclaw/backups" "$TEST_ROOT/home/claworc/.openclaw/real-backups"
+ln -s real-backups "$TEST_ROOT/home/claworc/.openclaw/backups"
+assert_no_stop "$backup"
+rm "$TEST_ROOT/home/claworc/.openclaw/backups"; mv "$TEST_ROOT/home/claworc/.openclaw/real-backups" "$TEST_ROOT/home/claworc/.openclaw/backups"
+rm "$DB-shm"; ln -s /nonexistent "$DB-shm"; assert_no_stop "$backup"; rm "$DB-shm"
+mv "$TEST_ROOT$backup/.complete" "$TEST_ROOT$backup/.pending"
+assert_no_stop "$backup"
+mv "$TEST_ROOT$backup/.pending" "$TEST_ROOT$backup/.complete"
+mv "$TEST_ROOT$backup/a/agent/openclaw-agent.sqlite-wal" "$T/wal"
+ln -s "$T/wal" "$TEST_ROOT$backup/a/agent/openclaw-agent.sqlite-wal"
+assert_no_stop "$backup"
+rm "$TEST_ROOT$backup/a/agent/openclaw-agent.sqlite-wal"
+mv "$T/wal" "$TEST_ROOT$backup/a/agent/openclaw-agent.sqlite-wal"
+mv "$TEST_ROOT$backup/a" "$TEST_ROOT$backup/real-a"
+ln -s real-a "$TEST_ROOT$backup/a"
+assert_no_stop "$backup"
+rm "$TEST_ROOT$backup/a"; mv "$TEST_ROOT$backup/real-a" "$TEST_ROOT$backup/a"
+mv "$TEST_ROOT/home/claworc/.openclaw/agents/a" "$TEST_ROOT/home/claworc/.openclaw/agents/real-a"
+ln -s real-a "$TEST_ROOT/home/claworc/.openclaw/agents/a"
+assert_no_stop "$backup"
+rm "$TEST_ROOT/home/claworc/.openclaw/agents/a"; mv "$TEST_ROOT/home/claworc/.openclaw/agents/real-a" "$TEST_ROOT/home/claworc/.openclaw/agents/a"
+# Critical validation repeats after the stop; no files are copied on failure.
+printf untouched > "$DB"
+export BREAK_AFTER_PREFLIGHT=1 BREAK_MARKER=$backup
+if run --restore "$backup"; then fail 'post-stop invalidation accepted'; fi
+[ "$(cat "$DB")" = untouched ] || fail 'restore copied after post-stop invalidation'
+grep -q 'service left stopped' "$T/out" || fail 'post-stop failure not reported'
+unset BREAK_AFTER_PREFLIGHT BREAK_MARKER
+touch "$TEST_ROOT$backup/.complete"
+# Unsafe backup sources (including dangling symlinks, directories and linked
+# intermediate directories) fail without doctor or a completion marker.
+assert_bad_source() {
+    local doctors markers
+    doctors=$(grep -c '^doctor$' "$TEST_ROOT/actions" || :)
+    markers=$(find "$TEST_ROOT/home/claworc/.openclaw/backups" -name .complete | wc -l)
+    if run --force; then fail 'unsafe backup source accepted'; fi
+    [ "$(grep -c '^doctor$' "$TEST_ROOT/actions" || :)" = "$doctors" ] || fail 'doctor ran after invalid source'
+    [ "$(find "$TEST_ROOT/home/claworc/.openclaw/backups" -name .complete | wc -l)" = "$markers" ] || fail 'invalid source produced complete backup'
+}
+rm "$DB-wal"; ln -s /nonexistent "$DB-wal"; assert_bad_source; rm "$DB-wal"
+mkdir "$DB-wal"; assert_bad_source; rmdir "$DB-wal"
+mv "$DB" "$T/db"; ln -s "$T/db" "$DB"; assert_bad_source; rm "$DB"; mv "$T/db" "$DB"
+mv "$TEST_ROOT/home/claworc/.openclaw/agents/a/agent" "$TEST_ROOT/home/claworc/.openclaw/agents/a/real"
+ln -s real "$TEST_ROOT/home/claworc/.openclaw/agents/a/agent"; assert_bad_source
+rm "$TEST_ROOT/home/claworc/.openclaw/agents/a/agent"; mv "$TEST_ROOT/home/claworc/.openclaw/agents/a/real" "$TEST_ROOT/home/claworc/.openclaw/agents/a/agent"
+ln -s /nonexistent "$TEST_ROOT/home/claworc/.openclaw/openclaw.json"; assert_bad_source; rm "$TEST_ROOT/home/claworc/.openclaw/openclaw.json"
 # Legacy service selection and ambiguity refusal.
 mv "$TEST_ROOT/run/service/svc-agent" "$TEST_ROOT/run/service/svc-openclaw"
 if run --force; then fail 'doctor failure returned success'; fi
