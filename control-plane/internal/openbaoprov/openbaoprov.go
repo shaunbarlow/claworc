@@ -32,8 +32,8 @@ import (
 // handlers.buildOpenbaoEnvVars), same convention as connectorprov.WorkloadName.
 const WorkloadName = "claworc-openbao"
 
-// dataVolumeName is the persistent volume backing OpenBao's file storage
-// backend (encrypted-at-rest by OpenBao itself once initialized) at
+// dataVolumeName is the persistent volume backing OpenBao's storage
+// (raft, under raftPath) (encrypted-at-rest by OpenBao itself once initialized) at
 // /openbao/data.
 const dataVolumeName = "claworc-openbao-data"
 
@@ -54,6 +54,29 @@ const containerPort = 8200
 // On Kubernetes the equivalent guarantee comes from FSGroup below, since a
 // PVC ignores the image directory's ownership.
 const storagePath = "/openbao/file"
+
+// raftPath is where OpenBao's integrated (raft) storage lives: a
+// subdirectory of the same volume, so the volume's ownership guarantee above
+// still applies. OpenBao 2.7 removed the "file" backend, so storage moved to
+// raft. Installs that predate this keep their old file-backend data beside
+// it in /openbao/file and must be migrated once, with the OpenBao container
+// stopped, using an OpenBao release that still has the file backend (2.6.x):
+//
+//	storage_source "file" { path = "/openbao/file" }
+//	storage_destination "raft" { path = "/openbao/file/raft" node_id = "claworc-openbao" }
+//	cluster_addr = "http://127.0.0.1:8201"
+//
+//	bao operator migrate -config=migrate.hcl
+//
+// Unseal key and tokens are unchanged by the migration. Without it, OpenBao
+// starts on empty raft storage and reports itself uninitialized; see the
+// guard in handlers.ensureOpenbaoInitialized, which refuses to re-init over
+// stored keys.
+const raftPath = storagePath + "/raft"
+
+// clusterPort is raft's cluster address port (single node, never dialed by
+// peers, but required by the raft backend).
+const clusterPort = 8201
 
 // openbaoGID is the group the image's openbao user belongs to. Used as the
 // pod FSGroup on Kubernetes so the mounted PVC is group-writable by the
@@ -100,11 +123,12 @@ func buildSpec(cfg Config) orchestrator.WorkloadSpec {
 	fsGroup := openbaoGID
 
 	localConfig := fmt.Sprintf(`{
-  "storage": {"file": {"path": "%s"}},
+  "storage": {"raft": {"path": "%s", "node_id": "%s"}},
   "listener": {"tcp": {"address": "0.0.0.0:%d", "tls_disable": true}},
   "disable_mlock": true,
-  "api_addr": "http://%s:%d"
-}`, storagePath, containerPort, WorkloadName, containerPort)
+  "api_addr": "http://%s:%d",
+  "cluster_addr": "http://%s:%d"
+}`, raftPath, WorkloadName, containerPort, WorkloadName, containerPort, WorkloadName, clusterPort)
 
 	return orchestrator.WorkloadSpec{
 		Name:  WorkloadName,
