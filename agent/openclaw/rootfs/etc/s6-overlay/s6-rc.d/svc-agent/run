@@ -101,6 +101,17 @@ if [ -n "$OPENCLAW_INITIAL_CONTEXT_ENGINE_PLUGIN" ]; then
     ensure_versioned_plugin @martian-engineering/lossless-claw "$OPENCLAW_INITIAL_CONTEXT_ENGINE_PLUGIN" || exit 1
 fi
 
+# Homes created before the image switched logging.file to agent.log keep the
+# legacy /var/log/claworc/openclaw.log in their persisted config (the
+# Dockerfile only sets it in the baked skeleton). init-setup makes that path
+# a symlink to agent.log, and openclaw refuses to append through a symlink
+# ("log file append failed; records dropped"), so repoint it. Only the legacy
+# value is rewritten; any other custom path is left alone.
+case "$(s6-setuidgid claworc openclaw config get logging.file 2>/dev/null | tail -n 1)" in
+    *"/var/log/claworc/openclaw.log"*)
+        s6-setuidgid claworc openclaw config set logging.file /var/log/claworc/agent.log ;;
+esac
+
 # Always reaffirm gateway settings — these are baked into the skeleton too,
 # but writing them here keeps a single source of truth and lets ops change
 # them by editing this file without rebuilding the image.
