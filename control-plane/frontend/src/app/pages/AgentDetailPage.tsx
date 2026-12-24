@@ -1216,6 +1216,32 @@ export default function AgentDetailPage() {
             emptyMessage="No instance-specific env vars. Globals from Settings apply."
           />
 
+          {/* Host Docker socket access (admin + Docker backend only) */}
+          {isAdmin && health?.orchestrator_backend === "docker" && (
+            <div className="bg-white rounded-lg border border-red-300 p-6 space-y-3">
+              <h3 className="text-sm font-medium text-gray-900">Docker host socket access</h3>
+              <p className="text-sm font-semibold text-red-700">
+                Warning: Access to the host Docker socket is effectively root access to the host. This agent can control host containers and compromise the host and its data. Enable only for agents you fully trust.
+              </p>
+              <p className="text-xs text-gray-600">
+                After changing this setting, use Restart to recreate the agent container. Revocation is not complete until recreation succeeds. Existing agent images may need updating for socket permissions; a Docker client is also required.
+              </p>
+              <label className="flex items-start gap-2 cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={instance.docker_socket_enabled ?? false}
+                  disabled={updateMutation.isPending}
+                  onChange={(e) => updateMutation.mutate({
+                    id: instanceId,
+                    payload: { docker_socket_enabled: e.target.checked },
+                  })}
+                  className="mt-0.5"
+                />
+                <span className="text-sm text-gray-700">Allow this agent to access the host Docker socket</span>
+              </label>
+            </div>
+          )}
+
           {/* Ports (admin + K8s only) */}
           {isAdmin && isKubernetes && (
             <PortsEditor

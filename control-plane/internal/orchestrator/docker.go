@@ -635,6 +635,14 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
+// dockerSocketMounts is an explicit, per-instance grant of the Docker host daemon.
+func dockerSocketMounts(enabled bool) []mount.Mount {
+	if !enabled {
+		return nil
+	}
+	return []mount.Mount{{Type: mount.TypeBind, Source: "/var/run/docker.sock", Target: "/var/run/docker.sock"}}
+}
+
 // createContainer builds and starts a container from CreateParams (without pulling or creating volumes).
 func (d *DockerOrchestrator) createContainer(ctx context.Context, params CreateParams) error {
 	var env []string
@@ -655,6 +663,7 @@ func (d *DockerOrchestrator) createContainer(ctx context.Context, params CreateP
 		{Type: mount.TypeVolume, Source: d.volumeName(params.Name, "homebrew"), Target: "/home/linuxbrew/.linuxbrew"},
 		{Type: mount.TypeVolume, Source: d.volumeName(params.Name, "home"), Target: "/home/claworc"},
 	}
+	mounts = append(mounts, dockerSocketMounts(params.DockerSocketEnabled)...)
 	for _, sfm := range params.SharedFolderMounts {
 		if sfm.HostPath != "" {
 			// Create the host directory (recursively) so the bind mount can

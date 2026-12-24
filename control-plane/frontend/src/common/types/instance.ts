@@ -103,6 +103,8 @@ export interface Instance {
   connector_admin_access_enabled: boolean;
   /** True once this agent has been minted an OpenConnector runtime token (connector_mcp_enabled + provisioning completed). */
   has_connector_access: boolean;
+  /** Per-agent opt-in to mount the host Docker socket (admin only). */
+  docker_socket_enabled: boolean;
 }
 
 /** One shared OpenBao secret set grant: read-only or read+write access to secret/shared/<set_name>/*. */
@@ -213,6 +215,8 @@ export interface InstanceUpdatePayload {
   connector_mcp_enabled?: boolean;
   /** Opt this agent into/out of having the connector's admin token injected into its env (admin only). */
   connector_admin_access_enabled?: boolean;
+  /** Opt this agent into/out of the host Docker socket mount (admin only). */
+  docker_socket_enabled?: boolean;
 }
 
 export interface InstanceStats {
