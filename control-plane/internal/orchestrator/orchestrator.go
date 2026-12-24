@@ -131,24 +131,25 @@ type SharedFolderMount struct {
 }
 
 type CreateParams struct {
-	Name               string
-	CPURequest         string
-	CPULimit           string
-	MemoryRequest      string
-	MemoryLimit        string
-	StorageHomebrew    string
-	StorageHome        string
-	ContainerImage     string
-	VNCResolution      string
-	Timezone           string
-	UserAgent          string
-	EnvVars            map[string]string
-	PodAnnotations     map[string]string
-	NodeSelector       map[string]string
-	Tolerations        []Toleration
-	Affinity           string // raw JSON, empty = none
-	OnProgress         func(string)
-	SharedFolderMounts []SharedFolderMount
+	DockerSocketEnabled bool // Docker only; full daemon/host access when enabled.
+	Name                string
+	CPURequest          string
+	CPULimit            string
+	MemoryRequest       string
+	MemoryLimit         string
+	StorageHomebrew     string
+	StorageHome         string
+	ContainerImage      string
+	VNCResolution       string
+	Timezone            string
+	UserAgent           string
+	EnvVars             map[string]string
+	PodAnnotations      map[string]string
+	NodeSelector        map[string]string
+	Tolerations         []Toleration
+	Affinity            string // raw JSON, empty = none
+	OnProgress          func(string)
+	SharedFolderMounts  []SharedFolderMount
 	// Ports are additional TCP ports exposed by the instance's main container
 	// and published via a ClusterIP Service of the same name (K8s only; the
 	// Docker backend ignores this - it has its own fixed port set). Empty for

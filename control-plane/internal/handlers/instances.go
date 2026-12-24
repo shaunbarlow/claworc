@@ -169,6 +169,7 @@ type modelsResponse struct {
 }
 
 type instanceResponse struct {
+	DockerSocketEnabled         bool                       `json:"docker_socket_enabled"`
 	ID                          uint                       `json:"id"`
 	Name                        string                     `json:"name"`
 	DisplayName                 string                     `json:"display_name"`
@@ -780,6 +781,7 @@ func instanceToResponse(inst database.Instance, status string) instanceResponse 
 		Ports:                       ports,
 		SecretGrants:                database.ParseSecretGrants(inst.SecretGrants),
 		HasOpenbaoAccess:            inst.OpenbaoToken != "",
+		DockerSocketEnabled:         inst.DockerSocketEnabled,
 		ConnectorMCPEnabled:         inst.ConnectorMCPEnabled,
 		ConnectorAdminAccessEnabled: inst.ConnectorAdminAccessEnabled,
 		HasConnectorAccess:          inst.ConnectorRuntimeToken != "",
@@ -1117,6 +1119,7 @@ func buildCreateParams(inst database.Instance) orchestrator.CreateParams {
 	placement := instancePlacementParams(inst)
 
 	return orchestrator.CreateParams{
+		DockerSocketEnabled:       inst.DockerSocketEnabled,
 		Name:                      inst.Name,
 		CPURequest:                inst.CPURequest,
 		CPULimit:                  inst.CPULimit,
@@ -1843,6 +1846,7 @@ func GetInstance(w http.ResponseWriter, r *http.Request) {
 }
 
 type instanceUpdateRequest struct {
+	DockerSocketEnabled       *bool                      `json:"docker_socket_enabled"`
 	AgentType                 *string                    `json:"agent_type"` // validated via agentshim registry
 	BraveAPIKey               *string                    `json:"brave_api_key"`
 	SearchProvider            *string                    `json:"search_provider"` // "" clears the override; "brave" pins Brave
@@ -1907,6 +1911,32 @@ func UpdateInstance(w http.ResponseWriter, r *http.Request) {
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 		writeError(w, http.StatusBadRequest, "Invalid request body")
 		return
+	}
+
+	socketChanged := false
+	// This grants control of the Docker host, not merely access to a toolchain.
+	// Validate before applying any other updates to avoid partial unauthorized edits.
+	if body.DockerSocketEnabled != nil {
+		user := middleware.GetUser(r)
+		if user == nil || user.Role != "admin" {
+			writeError(w, http.StatusForbidden, "Only admins can configure Docker socket access")
+			return
+		}
+		if *body.DockerSocketEnabled {
+			orch := orchestrator.Get()
+			if orch == nil || orch.BackendName() != "docker" {
+				writeError(w, http.StatusBadRequest, "Docker socket access requires the Docker backend")
+				return
+			}
+		}
+		if *body.DockerSocketEnabled != inst.DockerSocketEnabled {
+			if err := database.DB.Model(&inst).Update("docker_socket_enabled", *body.DockerSocketEnabled).Error; err != nil {
+				writeError(w, http.StatusInternalServerError, "Failed to update Docker socket access")
+				return
+			}
+			inst.DockerSocketEnabled = *body.DockerSocketEnabled
+			socketChanged = true
+		}
 	}
 
 	// Reassign team. Admins always allowed; non-admins must be a manager
@@ -2460,7 +2490,7 @@ func UpdateInstance(w http.ResponseWriter, r *http.Request) {
 	}
 
 	resp := instanceToResponse(inst, status)
-	if (envVarsChanged || proxyChanged) && (restarting || status == "running") {
+	if socketChanged || ((envVarsChanged || proxyChanged) && (restarting || status == "running")) {
 		resp.RequiresRestart = true
 	}
 	resp.Restarting = restarting
@@ -3010,6 +3040,7 @@ func CloneInstance(w http.ResponseWriter, r *http.Request) {
 	var maxSortOrder int
 	database.DB.Model(&database.Instance{}).Select("COALESCE(MAX(sort_order), 0)").Scan(&maxSortOrder)
 
+	// Do not inherit Docker socket access: a clone requires its own admin opt-in.
 	inst := database.Instance{
 		Name:            cloneName,
 		DisplayName:     cloneDisplayName,

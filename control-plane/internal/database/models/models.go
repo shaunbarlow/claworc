@@ -93,8 +93,10 @@ type Instance struct {
 	StorageHome     string `gorm:"default:10Gi" json:"storage_home"`
 	BraveAPIKey     string `json:"-"`
 	ContainerImage  string `json:"container_image"`
-	VNCResolution   string `json:"vnc_resolution"`
-	GatewayToken    string `json:"-"`
+	// DockerSocketEnabled grants this instance access to the Docker host daemon.
+	DockerSocketEnabled bool   `gorm:"not null;default:false" json:"docker_socket_enabled"`
+	VNCResolution       string `json:"vnc_resolution"`
+	GatewayToken        string `json:"-"`
 	// ConnectionSecret authenticates this instance to the internal proxy's
 	// /connections/ Composio broker. Fernet-encrypted at rest; lazily generated
 	// and re-ensured on every (re)create so the CLAWORC_CONNECTION_SECRET env var

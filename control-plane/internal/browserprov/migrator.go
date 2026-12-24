@@ -137,17 +137,18 @@ func (m *Migrator) run(ctx context.Context, h *taskmanager.Handle, instanceID ui
 
 	h.UpdateMessage("Rolling out new agent image")
 	params := orchestrator.CreateParams{
-		Name:            inst.Name,
-		CPURequest:      inst.CPURequest,
-		CPULimit:        inst.CPULimit,
-		MemoryRequest:   inst.MemoryRequest,
-		MemoryLimit:     inst.MemoryLimit,
-		StorageHomebrew: inst.StorageHomebrew,
-		StorageHome:     inst.StorageHome,
-		ContainerImage:  agentImage,
-		VNCResolution:   inst.VNCResolution,
-		Timezone:        inst.Timezone,
-		UserAgent:       inst.UserAgent,
+		DockerSocketEnabled: inst.DockerSocketEnabled,
+		Name:                inst.Name,
+		CPURequest:          inst.CPURequest,
+		CPULimit:            inst.CPULimit,
+		MemoryRequest:       inst.MemoryRequest,
+		MemoryLimit:         inst.MemoryLimit,
+		StorageHomebrew:     inst.StorageHomebrew,
+		StorageHome:         inst.StorageHome,
+		ContainerImage:      agentImage,
+		VNCResolution:       inst.VNCResolution,
+		Timezone:            inst.Timezone,
+		UserAgent:           inst.UserAgent,
 	}
 	if err := m.orch.UpdateImage(ctx, inst.Name, params); err != nil {
 		// Pull/rollout failed — revert the row so the instance keeps using

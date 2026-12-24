@@ -12,6 +12,20 @@
 
 set -e
 
+# A deliberately mounted Docker socket is an explicit host-control grant.
+# Match its existing group inside this container; never chmod/chown the host
+# socket. This also makes SSH login sessions inherit access. Custom images
+# must arrange their own socket permissions.
+if [ -S /var/run/docker.sock ]; then
+    socket_gid="$(stat -c '%g' /var/run/docker.sock)"
+    socket_group="$(getent group "$socket_gid" | cut -d: -f1)"
+    if [ -z "$socket_group" ]; then
+        socket_group="claworc-docker-socket"
+        groupadd -g "$socket_gid" "$socket_group"
+    fi
+    usermod -a -G "$socket_group" claworc
+fi
+
 # SSH host keys: regenerate per-pod so every container has unique keys.
 if command -v ssh-keygen >/dev/null 2>&1; then
     ssh-keygen -A >/dev/null 2>&1 || true
