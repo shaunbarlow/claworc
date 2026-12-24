@@ -195,6 +195,14 @@ func ensureOpenbaoInitialized(ctx context.Context, mgr *openbaoprov.Manager) err
 		}
 	}
 
+	// Raft storage needs a moment after unsealing to elect itself leader;
+	// every write below fails until it has.
+	activeCtx, cancelActive := context.WithTimeout(ctx, 60*time.Second)
+	defer cancelActive()
+	if err := bootstrap.WaitActive(activeCtx); err != nil {
+		return err
+	}
+
 	// The root token is needed on every boot, not just the first: it is the
 	// only credential permitted to rewrite the admin policy and tune the
 	// token mount, and both of those have to be kept current.
