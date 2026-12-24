@@ -96,6 +96,36 @@ func (c *AdminClient) Unseal(ctx context.Context, key string) error {
 	return c.do(ctx, http.MethodPut, "/v1/sys/unseal", body, &resp, false)
 }
 
+// LeaderResponse is the subset of GET /v1/sys/leader this client needs.
+type LeaderResponse struct {
+	HAEnabled bool `json:"ha_enabled"`
+	IsSelf    bool `json:"is_self"`
+}
+
+// WaitActive blocks until this node can serve writes, or ctx ends. With raft
+// storage an unsealed node is not immediately active: it must first win a
+// (single-node) leader election, which takes a few seconds, and writes
+// before then fail with "local node not active but active cluster node not
+// found". Without HA (the old file backend) a node is active as soon as it
+// is unsealed. GET /v1/sys/leader is unauthenticated.
+func (c *AdminClient) WaitActive(ctx context.Context) error {
+	for {
+		var resp LeaderResponse
+		err := c.do(ctx, http.MethodGet, "/v1/sys/leader", nil, &resp, false)
+		if err == nil && (!resp.HAEnabled || resp.IsSelf) {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			if err != nil {
+				return fmt.Errorf("wait for active node: %w (last error: %v)", ctx.Err(), err)
+			}
+			return fmt.Errorf("wait for active node: %w", ctx.Err())
+		case <-time.After(time.Second):
+		}
+	}
+}
+
 // TuneTokenMaxTTL raises the max_lease_ttl of the token auth mount to ttl.
 // Required for any token to outlive OpenBao's 768h (32 day) default: a
 // create request asking for more is silently capped to the mount maximum
